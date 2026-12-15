@@ -255,6 +255,7 @@ wsldrive mount W: --distro Ubuntu --wsl-root ~/project --hvsocket   # ... over H
 
 `--distro` auto-launches `wsldrived` in the distro over `wsl.exe`, mounts, and tears it down on exit
 (the agent self-terminates if the Windows side goes away). Ctrl+C unmounts cleanly. To attach to an
+agent you started yourself: `wsldrive mount W: --connect tcp://127.0.0.1:7788`.
 
 **A lost connection is a pause, not the end of the mount.** If the agent goes away (it crashed, was
 killed, or the transport dropped), the mount stays up: directory listings and cached files keep
@@ -266,7 +267,6 @@ A request that waits longer than 30 s fails with `EIO`; `--reconnect-timeout S` 
 `--no-reconnect` restores the old behaviour of unmounting when the connection drops. Read-only
 requests cut off mid-flight are retried. A write in flight at that moment fails, because the client
 cannot tell whether it reached the disk.
-agent you started yourself: `wsldrive mount W: --connect tcp://127.0.0.1:7788`.
 
 ### Direction B — mount a Windows drive inside WSL
 
