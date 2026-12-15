@@ -15,6 +15,12 @@
   untouched because the bridge sits on the invalidation path rather than the data path. On by
   default; `wsldrive mount --no-inotify` turns it off. How it works, and what it does not cover, is
   in [`docs/inotify.md`](docs/inotify.md).
+- **File changes made inside WSL now raise Windows change notifications.** On a Direction A drive,
+  Explorer refreshes by itself and `ReadDirectoryChangesW` watchers (Visual Studio, VS Code,
+  JetBrains IDEs, Gradle, `FileSystemWatcher`) fire for edits made on the Linux side, which
+  `\\wsl.localhost` never does ([microsoft/WSL#7674](https://github.com/microsoft/WSL/issues/7674)).
+  Create, modify, delete and directory changes each raise the matching action; a rename arrives as
+  a removal and an addition. On by default; `wsldrive mount --no-notify` turns it off (#124).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
 
 ### Changed

@@ -209,6 +209,13 @@ an unrelated delete and create. The events are the kernel's own, so any watcher 
 On by default. `wsldrive mount --no-inotify` turns it off. Mechanism, guarantees and the two things
 it does not cover: [`docs/inotify.md`](docs/inotify.md).
 
+The other way round works too. On a Direction A drive, a change made inside WSL raises a Windows
+change notification, so Explorer refreshes by itself and `ReadDirectoryChangesW` watchers (Visual
+Studio, VS Code, JetBrains IDEs, Gradle, .NET `FileSystemWatcher`) fire. `\\wsl.localhost` raises none
+([microsoft/WSL#7674](https://github.com/microsoft/WSL/issues/7674)). A rename arrives as a removal
+followed by an addition, because WinFsp's FUSE layer has no rename notification. `--no-notify` turns
+it off.
+
 ### What gets served (and what doesn't)
 
 The default root is your **home directory** (`~`) — that is where the work is, and it keeps the tree
