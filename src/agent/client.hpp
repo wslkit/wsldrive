@@ -325,6 +325,24 @@ class RemoteRoot {
   // newer was resolved before (or during) the mutation and is discarded; the
   // mutation's own watcher events follow in a newer batch. Guarded by tree_mu_.
   std::unordered_map<std::string, std::uint64_t, StringHash, std::equal_to<>> local_mutations_;
+  // Paths with a mutation sent and not yet acknowledged (count per path; under
+  // tree_mu_). An invalidation for such a path may have been resolved before
+  // the mutation and still arrive before its ack - local_mutations_ cannot
+  // catch that, it only learns the generation from the ack. Applying it would
+  // put pre-mutation attributes in the mirror (git then reads its own config
+  // short) and report the mount's own change back as a remote one. #139
+  std::unordered_map<std::string, std::uint32_t, StringHash, std::equal_to<>> inflight_mutations_;
+  class MutationGuard {
+   public:
+    MutationGuard(RemoteRoot& root, std::string_view a, std::string_view b = {});
+    ~MutationGuard();
+    MutationGuard(const MutationGuard&) = delete;
+    MutationGuard& operator=(const MutationGuard&) = delete;
+
+   private:
+    RemoteRoot& root_;
+    std::string a_, b_;
+  };
   void note_mutation(std::string_view path, std::uint64_t generation);  // call under tree_mu_ (write)
   // Reads the trailing ack of a mutation reply and records it for `paths`.
   Result<std::uint64_t> take_ack(proto::Reader& r) noexcept;

@@ -775,6 +775,22 @@ Result<std::string> RemoteRoot::readlink(std::string_view path, std::chrono::mil
   return target;
 }
 
+RemoteRoot::MutationGuard::MutationGuard(RemoteRoot& root, std::string_view a, std::string_view b)
+    : root_(root), a_(normalize_path(a)), b_(b.empty() ? std::string{} : normalize_path(b)) {
+  std::unique_lock lock(root_.tree_mu_);
+  ++root_.inflight_mutations_[a_];
+  if (!b_.empty()) ++root_.inflight_mutations_[b_];
+}
+
+RemoteRoot::MutationGuard::~MutationGuard() {
+  std::unique_lock lock(root_.tree_mu_);
+  for (const std::string* p : {&a_, &b_}) {
+    if (p->empty()) continue;
+    if (const auto it = root_.inflight_mutations_.find(*p); it != root_.inflight_mutations_.end() && --it->second == 0)
+      root_.inflight_mutations_.erase(it);
+  }
+}
+
 void RemoteRoot::note_mutation(std::string_view path, std::uint64_t generation) {
   // Without a watcher nothing ever retires these; keep the table from growing
   // without bound on a long-lived mount that only writes.
@@ -789,6 +805,7 @@ Result<std::uint64_t> RemoteRoot::take_ack(proto::Reader& r) noexcept {
 }
 
 Result<void> RemoteRoot::create_file(std::string_view path, std::uint32_t mode, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_create_request(w, proto::CreateRequest{.path = path, .mode = mode});
@@ -808,6 +825,7 @@ Result<void> RemoteRoot::create_file(std::string_view path, std::uint32_t mode, 
 
 Result<std::uint64_t> RemoteRoot::write(std::string_view path, std::uint64_t offset, std::span<const std::byte> data,
                                         std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_write_request(w, proto::WriteRequest{.path = path, .offset = offset, .data = data});
@@ -840,6 +858,7 @@ Result<std::uint64_t> RemoteRoot::write(std::string_view path, std::uint64_t off
 }
 
 Result<void> RemoteRoot::truncate(std::string_view path, std::uint64_t size, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_truncate_request(w, proto::TruncateRequest{.path = path, .size = size});
@@ -862,6 +881,7 @@ Result<void> RemoteRoot::truncate(std::string_view path, std::uint64_t size, std
 }
 
 Result<void> RemoteRoot::chmod(std::string_view path, std::uint32_t mode, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_chmod_request(w, proto::ChmodRequest{.path = path, .mode = mode & 07777u});
@@ -889,6 +909,7 @@ Result<void> RemoteRoot::chmod(std::string_view path, std::uint32_t mode, std::c
 }
 
 Result<void> RemoteRoot::mkdir(std::string_view path, std::uint32_t mode, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_mkdir_request(w, proto::MkdirRequest{.path = path, .mode = mode});
@@ -905,6 +926,7 @@ Result<void> RemoteRoot::mkdir(std::string_view path, std::uint32_t mode, std::c
 }
 
 Result<void> RemoteRoot::unlink(std::string_view path, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_path_request(w, proto::PathRequest{.path = path});
@@ -922,6 +944,7 @@ Result<void> RemoteRoot::unlink(std::string_view path, std::chrono::milliseconds
 }
 
 Result<void> RemoteRoot::rmdir(std::string_view path, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, path);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_path_request(w, proto::PathRequest{.path = path});
@@ -939,6 +962,7 @@ Result<void> RemoteRoot::rmdir(std::string_view path, std::chrono::milliseconds 
 }
 
 Result<void> RemoteRoot::rename(std::string_view from, std::string_view to, std::chrono::milliseconds timeout) {
+  const MutationGuard in_flight(*this, from, to);  // see inflight_mutations_
   std::vector<std::byte> pl;
   proto::Writer w(pl);
   proto::write_rename_request(w, proto::RenameRequest{.from = from, .to = to});
@@ -1181,14 +1205,29 @@ void RemoteRoot::apply_invalidation(std::span<const std::byte> payload) {
   {
     std::unique_lock lock(tree_mu_);
     for (const proto::InvalidationOp& op : batch->ops) {
+      // The first batch after this client's own mutation of a path is that
+      // mutation coming back from the agent's watcher. It still updates the
+      // mirror (the disk's attributes beat the optimistic ones), but it is not
+      // news: the kernel raised its own notification when the local call ran,
+      // and replaying it - the inotify bridge re-creating or re-renaming the
+      // path - would act on whatever the application has put there since. git
+      // creates the next index.lock straight after renaming the last one, and a
+      // replayed rename moved that open file onto index (#139). The cost: a
+      // remote change to the same path whose batch lands in that slot (the
+      // echo itself having been resolved before the ack) updates the mirror
+      // without a notification.
+      bool echo = false;
       // An op for a path this client mutated is applied only if the batch is
       // newer than the mutation's acknowledgement; otherwise the agent resolved
       // it before (or while) the mutation happened and it would undo the
       // mirror's own, correct, update - e.g. resurrect a file just renamed away.
       if (op.kind != InvalidationKind::Rescan) {
+        // Possibly older than a mutation not yet acknowledged; see inflight_mutations_.
+        if (inflight_mutations_.contains(op.path)) continue;
         if (const auto it = local_mutations_.find(op.path); it != local_mutations_.end()) {
           if (batch->generation <= it->second) continue;  // stale relative to our mutation
-          local_mutations_.erase(it);                      // caught up; back to normal
+          local_mutations_.erase(it);  // caught up; back to normal
+          echo = true;
         }
       }
       switch (op.kind) {
@@ -1200,7 +1239,7 @@ void RemoteRoot::apply_invalidation(std::span<const std::byte> payload) {
           const bool existed = tree_.lookup(op.path, mode()).has_value();
           ChangeKind change = op.change;
           if (!is_move(change)) change = existed ? ChangeKind::Modified : ChangeKind::Created;
-          applied.push_back(AppliedChange{change, op.path, op.cookie, op.attr.kind, false});
+          if (!echo) applied.push_back(AppliedChange{change, op.path, op.cookie, op.attr.kind, false});
           (void)tree_.upsert_path(op.path, op.attr);
           break;
         }
@@ -1212,7 +1251,7 @@ void RemoteRoot::apply_invalidation(std::span<const std::byte> payload) {
           // deletion that never happened. The source half of a move is the
           // exception: its partner's arrival is real either way, and dropping
           // half of a pair costs the consumer the move.
-          if (id || op.change == ChangeKind::MovedFrom) {
+          if (!echo && (id || op.change == ChangeKind::MovedFrom)) {
             const NodeKind kind = id ? tree_.node(*id).attr.kind : NodeKind::File;
             applied.push_back(AppliedChange{op.change == ChangeKind::MovedFrom ? ChangeKind::MovedFrom
                                                                                : ChangeKind::Removed,

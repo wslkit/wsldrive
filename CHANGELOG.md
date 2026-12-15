@@ -76,6 +76,16 @@
 
 ### Fixed
 
+- **git on a Direction B mount no longer fails at random under load.** About 1 git command in 4
+  failed on a busy 2-core machine, with "unknown error occurred while reading the configuration
+  files", "index file smaller than expected", "unable to get current working directory" or a missing
+  object. The agent's watcher reports every change the mount itself makes, and two things went
+  wrong with those reports. One resolved before a change but delivered ahead of its acknowledgement
+  put stale attributes back in the mirror. And replaying the mount's own change through the inotify
+  bridge acted on whatever had replaced the path since: re-renaming git's `index.lock` moved its
+  next, still open, `index.lock` onto `index`. Changes now count as in flight from the moment they
+  are sent, and the report of a change the mount made updates the mirror without being replayed. A
+  git workload that failed 39 times in 150 runs now passes 450 of 450 (#139).
 - A directory that is removed or renamed now takes its subtree's cached file
   contents with it, instead of leaving them resident and unreachable.
 - `write()` and `truncate()` move the mirror's version on, so a read-ahead
