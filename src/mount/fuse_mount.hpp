@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -35,7 +36,9 @@ class FuseMount {
   ///
   /// With `notify_changes`, far-side changes are also delivered to local
   /// `inotify` watchers, so watch-mode tools react to edits made on the other
-  /// side of the boundary (see FsNotifyBridge). Linux only; ignored elsewhere.
+  /// side of the boundary (see FsNotifyBridge). On Windows the same flag raises
+  /// change notifications instead, so ReadDirectoryChangesW watchers (Explorer,
+  /// IDEs) see changes made on the Linux side.
   [[nodiscard]] Result<void> mount(const std::string& mountpoint, bool writeback = false,
                                    bool notify_changes = true);
 
@@ -55,6 +58,8 @@ class FuseMount {
   agent::RemoteRoot& root_;
   FsNotifyBridge notify_;
   void* fuse_ = nullptr;  // struct fuse*
+  void* context_ = nullptr;    // the mount's Context (fuse_mount.cpp)
+  void* notify_fn_ = nullptr;  // Windows: fsp_fuse_notify, when change notification is on
   std::string mountpoint_;
   std::thread loop_;
   std::atomic<bool> mounted_{false};
@@ -64,7 +69,11 @@ class FuseMount {
   std::thread inval_;
   std::mutex inval_mu_;
   std::condition_variable inval_cv_;
-  std::deque<std::string> inval_queue_;
+  struct InvalItem {
+    std::string path;         // absolute FUSE path
+    std::uint32_t action = 0;  // Windows: WinFsp notify action; Linux: unused
+  };
+  std::deque<InvalItem> inval_queue_;
   bool inval_stop_ = false;
 };
 

@@ -141,7 +141,7 @@ void usage() {
       "                                                       (check the WinFsp + WSL environment)\n"
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
-      "  wsldrive mount <mountpoint> --connect <endpoint> [--writeback] [--no-prefetch] [--no-inotify]\n"
+      "  wsldrive mount <mountpoint> --connect <endpoint> [--writeback] [--no-prefetch] [--no-inotify|--no-notify]\n"
       "                                                       (attach to an agent)\n"
 #endif
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
@@ -442,7 +442,7 @@ int main(int argc, char** argv) {
         writeback = true;
       else if (a == "--no-prefetch")
         prefetch = false;
-      else if (a == "--no-inotify")
+      else if (a == "--no-inotify" || a == "--no-notify")
         notify_changes = false;
       else if (a == "--distro") {
         distro = val();
@@ -659,8 +659,13 @@ int main(int argc, char** argv) {
     }
     install_mount_signal_handler();
     std::printf("mounted. Ctrl+C to unmount.\n");
+#ifdef _WIN32
+    if (notify_changes)
+      std::printf("far-side changes raise Windows change notifications (--no-notify turns this off)\n");
+#else
     if (notify_changes && wsld::mount::FsNotifyBridge::supported())
       std::printf("far-side changes are delivered to local inotify watchers (--no-inotify turns this off)\n");
+#endif
     std::fflush(stdout);
     std::uint64_t rescans_seen = 0, rescan_failures_seen = 0;
     while (fm.mounted() && root.connected() && !g_mount_stop.load()) {

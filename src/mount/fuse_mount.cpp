@@ -1,5 +1,6 @@
 #include "mount/fuse_mount.hpp"
 
+#include "core/change_notify.hpp"
 #include "core/metadata_tree.hpp"
 #include "core/path.hpp"
 
@@ -38,6 +39,8 @@ using DevT = dev_t;
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
@@ -61,6 +64,12 @@ struct Context {
   // consult it before acting, because a handful of the requests they see are
   // the bridge's own and must be answered here rather than forwarded.
   FsNotifyBridge* notify = nullptr;
+#ifdef _WIN32
+  // WinFsp's FUSE2-level handle, captured in op_init. The FUSE3 API has no
+  // notify call; fsp_fuse_notify takes this handle, which is what
+  // fuse_get_context()->fuse holds inside any callback (fuse2to3.c).
+  std::atomic<void*> fuse2{nullptr};
+#endif
 };
 
 Context* ctx() { return static_cast<Context*>(fuse_get_context()->private_data); }
@@ -116,6 +125,18 @@ bool load_winfsp_dll() {
   path += L"bin\\winfsp-x64.dll";
   return ::LoadLibraryW(path.c_str()) != nullptr;
 }
+
+// fsp_fuse_notify(env, struct fuse* (FUSE2), path, action): exported by
+// winfsp-x64.dll but declared only in the FUSE2 headers, which cannot be
+// included beside the FUSE3 ones. Resolved at run time; null on a WinFsp too
+// old to have it (pre-2021), in which case notifications are simply off.
+using FspFuseNotifyFn = int (*)(struct fsp_fuse_env*, void*, const char*, std::uint32_t);
+FspFuseNotifyFn resolve_fsp_fuse_notify() {
+  const HMODULE dll = ::GetModuleHandleW(L"winfsp-x64.dll");
+  if (dll == nullptr) return nullptr;
+  return reinterpret_cast<FspFuseNotifyFn>(reinterpret_cast<void*>(::GetProcAddress(dll, "fsp_fuse_notify")));
+}
+
 #endif
 
 // Name shown in a directory listing: on Windows, escape characters illegal in
@@ -535,6 +556,9 @@ void* op_init(struct fuse_conn_info* conn, struct fuse_config* cfg) {
     //    points for the two.
     //  - FUSE_CAP_AUTO_INVAL_DATA covers the same ground as auto_cache above.
   }
+#ifdef _WIN32
+  static_cast<Context*>(fuse_get_context()->private_data)->fuse2.store(fuse_get_context()->fuse);
+#endif
   return fuse_get_context()->private_data;
 }
 
@@ -574,6 +598,10 @@ Result<void> FuseMount::mount(const std::string& mountpoint, bool writeback, boo
 
   static Context context;  // FUSE keeps a single mount per process here
   context.root = &root_;
+  context_ = &context;
+#ifdef _WIN32
+  context.fuse2.store(nullptr);  // set again by op_init for this mount
+#endif
   // Every handler below resolves case-insensitively (a Windows volume has to,
   // and Direction B keeps the same behaviour so both mounts agree). The client
   // has to resolve the same way, or a read of `readme.md` against a stored
@@ -636,38 +664,55 @@ Result<void> FuseMount::mount(const std::string& mountpoint, bool writeback, boo
   // change either way" and concluded it was free there. The measurement was
   // right and the conclusion was wrong: it is free because it does nothing.
   //
-  // So Direction A gets a thread and a queue that exist only to call a no-op a
-  // few thousand times per burst. Skip both, and stop implying a coherence
-  // mechanism is running there when none is. What WinFsp does offer is a mount
-  // option, -o FileInfoTimeout / -o DirInfoTimeout; see #88.
-#ifndef _WIN32
-  {
-    std::lock_guard lock(inval_mu_);
-    inval_stop_ = false;
-    inval_queue_.clear();
-  }
-  inval_ = std::thread([this] { inval_loop(); });
-  // Only the paths the client actually applied: an op it discarded as stale
-  // relative to its own mutation changed nothing, and punching for it would act
-  // on an event already judged obsolete. This also leaves the raw-batch
-  // InvalidationHook free for `wsldrive watch`.
-  root_.set_invalidated_paths_hook([this](std::span<const agent::RemoteRoot::AppliedChange> changes) {
-    // Two consumers of the same signal, and they want different things from it.
-    // The page-cache punch only needs to know which paths moved on; the
-    // notification bridge needs to know what happened to each of them.
+  // So Direction A does not punch. What it does instead, on the same thread and
+  // queue, is raise a Windows change notification for each applied change
+  // (fsp_fuse_notify -> FspFileSystemNotify), so ReadDirectoryChangesW watchers
+  // - Explorer, IDEs, build tools - see edits made inside WSL (#124). That call
+  // is an IOCTL to the WinFsp driver, so it also belongs off the reader thread.
+#ifdef _WIN32
+  notify_fn_ = notify_changes ? reinterpret_cast<void*>(resolve_fsp_fuse_notify()) : nullptr;
+  if (notify_changes && notify_fn_ == nullptr)
+    std::fprintf(stderr, "wsldrive: this WinFsp has no fsp_fuse_notify; Windows change notification is off\n");
+  const bool run_inval = notify_fn_ != nullptr;
+#else
+  const bool run_inval = true;
+#endif
+  if (run_inval) {
     {
       std::lock_guard lock(inval_mu_);
-      if (inval_stop_) return;
-      for (const auto& c : changes) {
-        if (c.rescan) continue;  // no path to punch; the whole mirror was replaced
-        if (inval_queue_.size() >= kInvalQueueCap) break;
-        inval_queue_.push_back(to_fuse_path(c.path));
-      }
-      inval_cv_.notify_one();
+      inval_stop_ = false;
+      inval_queue_.clear();
     }
-    notify_.post(changes);
-  });
-#endif  // !_WIN32
+    inval_ = std::thread([this] { inval_loop(); });
+    // Only the paths the client actually applied: an op it discarded as stale
+    // relative to its own mutation changed nothing, and punching or notifying
+    // for it would act on an event already judged obsolete. This also leaves
+    // the raw-batch InvalidationHook free for `wsldrive watch`.
+    root_.set_invalidated_paths_hook([this](std::span<const agent::RemoteRoot::AppliedChange> changes) {
+      // Two consumers of the same signal, and they want different things from
+      // it. The page-cache punch only needs to know which paths moved on; the
+      // notifications need to know what happened to each of them.
+      {
+        std::lock_guard lock(inval_mu_);
+        if (inval_stop_) return;
+        for (const auto& c : changes) {
+          if (c.rescan) continue;  // no path to name; the whole mirror was replaced
+          if (inval_queue_.size() >= kInvalQueueCap) break;
+#ifdef _WIN32
+          const std::uint32_t action = notify_action_for(c.change, c.kind);
+          if (action == notify_action::kNone) continue;
+          inval_queue_.push_back({to_fuse_path(c.path), action});
+#else
+          inval_queue_.push_back({to_fuse_path(c.path), 0});
+#endif
+        }
+        inval_cv_.notify_one();
+      }
+#ifndef _WIN32
+      notify_.post(changes);
+#endif
+    });
+  }
 
   loop_ = std::thread([this] {
     // Deliberately single-threaded. fuse_loop_mt() has been measured against
@@ -705,7 +750,7 @@ Result<void> FuseMount::mount(const std::string& mountpoint, bool writeback, boo
     notify_.set_invalidate([this](const std::string& rel) {
       std::lock_guard lock(inval_mu_);
       if (inval_stop_ || inval_queue_.size() >= kInvalQueueCap) return;
-      inval_queue_.push_back(to_fuse_path(rel));
+      inval_queue_.push_back({to_fuse_path(rel), 0});
       inval_cv_.notify_one();
     });
     if (auto r = notify_.start(mountpoint); !r)
@@ -716,17 +761,26 @@ Result<void> FuseMount::mount(const std::string& mountpoint, bool writeback, boo
 
 void FuseMount::inval_loop() {
   for (;;) {
-    std::string path;
+    InvalItem item;
     {
       std::unique_lock lock(inval_mu_);
       inval_cv_.wait(lock, [this] { return inval_stop_ || !inval_queue_.empty(); });
       if (inval_stop_) return;
-      path = std::move(inval_queue_.front());
+      item = std::move(inval_queue_.front());
       inval_queue_.pop_front();
     }
+#ifdef _WIN32
+    // The handle appears once WinFsp has called op_init, which is before it
+    // serves any request, so no change can be lost to a mount that is not up.
+    void* f2 = static_cast<Context*>(context_)->fuse2.load();
+    if (f2 == nullptr) continue;
+    // Best effort: a failure means the driver had no watcher interested.
+    (void)reinterpret_cast<FspFuseNotifyFn>(notify_fn_)(fsp_fuse_env(), f2, item.path.c_str(), item.action);
+#else
     // Best effort: a failure here means the kernel had nothing cached for the
     // path, which is the common case and not worth reporting.
-    (void)fuse_invalidate_path(static_cast<struct fuse*>(fuse_), path.c_str());
+    (void)fuse_invalidate_path(static_cast<struct fuse*>(fuse_), item.path.c_str());
+#endif
   }
 }
 
