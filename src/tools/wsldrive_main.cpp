@@ -5,8 +5,10 @@
 //   wsldrive fetch --listen hv://7788          (wait for the WSL2 agent to dial in)
 #include "agent/client.hpp"
 #include "core/auth_token.hpp"
+#include "core/mount_paths.hpp"
 #include "net/frame_channel.hpp"
 #include "net/socket.hpp"
+#include "tools/mount_registry.hpp"
 
 #ifdef _WIN32
 // wide.hpp sits under _WIN32, not WSLDRIVE_HAVE_WINFSP: `doctor` needs it and
@@ -14,12 +16,13 @@
 #include "platform/win/wide.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
 #include "mount/fuse_mount.hpp"
 #include <atomic>
-#include <filesystem>
 #endif
+#include <filesystem>
 #ifdef WSLDRIVE_HAVE_WINFSP
 #include "platform/win/wsl_launch.hpp"
 #endif
@@ -32,6 +35,7 @@
 #include <optional>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include "core/version.hpp"
 
@@ -128,6 +132,211 @@ std::optional<double> probe_loopback_rtt(const std::string& distro) {
 // the threshold does not have to be delicate.
 constexpr double kFastLoopbackMs = 5.0;
 
+// One argument quoted for CreateProcess, by the rules CommandLineToArgvW (and
+// so wsl.exe) uses to split it again: backslashes are literal except in front
+// of a quote, where they and the quote are escaped.
+std::wstring quote_win_arg(std::wstring_view a) {
+  if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) return std::wstring(a);
+  std::wstring out = L"\"";
+  std::size_t i = 0;
+  while (true) {
+    std::size_t backslashes = 0;
+    while (i < a.size() && a[i] == L'\\') {
+      ++i;
+      ++backslashes;
+    }
+    if (i == a.size()) {
+      out.append(backslashes * 2, L'\\');  // they now precede the closing quote
+      break;
+    }
+    if (a[i] == L'"')
+      out.append(backslashes * 2 + 1, L'\\');
+    else
+      out.append(backslashes, L'\\');
+    out.push_back(a[i++]);
+  }
+  out.push_back(L'"');
+  return out;
+}
+
+#ifdef WSLDRIVE_HAVE_WINFSP
+// `--wsl-root ~/x` reaches the agent as typed; the record needs the absolute
+// path, or a /home/... path given to `wsldrive path` would never match it. One
+// `printenv HOME` in the distro answers that. Left as typed if it fails.
+std::string resolve_wsl_home(const std::string& distro, const std::string& root) {
+  if (root.empty() || root[0] != '~' || (root.size() > 1 && root[1] != '/')) return root;
+  ::_putenv_s("WSL_UTF8", "1");
+  const std::string cmd = "wsl.exe" + (distro.empty() ? std::string() : " -d \"" + distro + "\"") +
+                          " -e printenv HOME 2>NUL";
+  std::FILE* pipe = ::_popen(cmd.c_str(), "r");
+  if (pipe == nullptr) return root;
+  std::string home;
+  char buf[512];
+  while (std::fgets(buf, sizeof(buf), pipe) != nullptr) home += buf;
+  if (::_pclose(pipe) != 0) return root;
+  while (!home.empty() && (home.back() == '\n' || home.back() == '\r')) home.pop_back();
+  if (home.empty() || home[0] != '/') return root;
+  return home + root.substr(1);
+}
+#endif
+
+#endif
+
+// Command-line arguments as UTF-8. On Windows argv is in the ANSI code page,
+// which cannot hold the U+F0xx names an escaped path contains, so the wide
+// command line is split again instead.
+std::vector<std::string> utf8_args(int argc, char** argv) {
+#ifdef _WIN32
+  int n = 0;
+  LPWSTR* w = ::CommandLineToArgvW(::GetCommandLineW(), &n);
+  if (w != nullptr) {
+    std::vector<std::string> out;
+    if (n == argc)
+      for (int i = 0; i < n; ++i) out.push_back(wsld::platform::win::to_utf8(w[i]));
+    ::LocalFree(w);
+    if (!out.empty()) return out;
+  }
+#endif
+  return std::vector<std::string>(argv, argv + argc);
+}
+
+// A path printed for a person or a script. On a Windows console it goes out as
+// UTF-16, so an escaped name shows as itself rather than as code-page debris.
+void print_path_line(std::string_view s) {
+#ifdef _WIN32
+  HANDLE out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD mode = 0;
+  if (out != nullptr && out != INVALID_HANDLE_VALUE && ::GetConsoleMode(out, &mode)) {
+    const std::wstring w = widen(s) + L"\n";
+    DWORD written = 0;
+    ::WriteConsoleW(out, w.data(), static_cast<DWORD>(w.size()), &written, nullptr);
+    return;
+  }
+#endif
+  std::fwrite(s.data(), 1, s.size(), stdout);
+  std::fputc('\n', stdout);
+}
+
+#ifdef _WIN32
+std::string current_dir_utf8() {
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (ec) return {};
+  return wsld::platform::win::to_utf8(cwd.wstring());
+}
+#endif
+
+// `p` made absolute against the current directory, unless it already is in
+// either style (a Linux path given on Windows, or the other way round, is left
+// for the translation to judge).
+std::string make_absolute(const std::string& p) {
+  if (wsld::path_style(p)) return p;
+  std::error_code ec;
+#ifdef _WIN32
+  const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(widen(p)), ec);
+  return ec ? p : wsld::platform::win::to_utf8(abs.wstring());
+#else
+  const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(p), ec);
+  return ec ? p : abs.string();
+#endif
+}
+
+// wsldrive path [-w|-u] <path>
+int run_path_command(const std::vector<std::string>& args) {
+  std::optional<wsld::PathStyle> want;
+  std::string input;
+  bool options_done = false;
+  for (std::size_t i = 2; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (!options_done && a == "-w")
+      want = wsld::PathStyle::Windows;
+    else if (!options_done && a == "-u")
+      want = wsld::PathStyle::Linux;
+    else if (!options_done && a == "--")
+      options_done = true;
+    else if (input.empty() && !a.empty())
+      input = a;
+    else {
+      std::fputs("usage: wsldrive path [-w|-u] <path>\n", stderr);
+      return 2;
+    }
+  }
+  if (input.empty()) {
+    std::fputs("usage: wsldrive path [-w|-u] <path>\n", stderr);
+    return 2;
+  }
+  const std::string abs = make_absolute(input);
+  const auto style = wsld::path_style(abs);
+  if (!style) {
+    std::fprintf(stderr, "wsldrive path: '%s' is not an absolute path\n", input.c_str());
+    return 2;
+  }
+  const wsld::PathStyle target =
+      want.value_or(*style == wsld::PathStyle::Windows ? wsld::PathStyle::Linux : wsld::PathStyle::Windows);
+  if (target == *style) {
+    // Already on the requested side; like `wslpath -u /x`, hand it back (normalised).
+    auto n = target == wsld::PathStyle::Windows ? wsld::normalize_windows_path(abs) : wsld::normalize_linux_path(abs);
+    if (!n) {
+      std::fprintf(stderr, "wsldrive path: '%s' is not a valid path\n", input.c_str());
+      return 2;
+    }
+    print_path_line(*n);
+    return 0;
+  }
+  const std::vector<wsld::MountRecord> mounts = wsld::tools::active_mounts();
+  auto r = target == wsld::PathStyle::Linux ? wsld::to_linux_path(abs, mounts) : wsld::to_windows_path(abs, mounts);
+  if (!r) {
+    if (r.error() == wsld::Errc::NotFound)
+      std::fprintf(stderr, "wsldrive path: '%s' is not on an active wsldrive mount%s\n", abs.c_str(),
+                   mounts.empty() ? " (no mounts are running)" : "");
+    else
+      std::fprintf(stderr, "wsldrive path: '%s' has no %s equivalent (a name the other side cannot hold)\n",
+                   abs.c_str(), target == wsld::PathStyle::Windows ? "Windows" : "Linux");
+    return 1;
+  }
+  print_path_line(r->path);
+  return 0;
+}
+
+#ifdef _WIN32
+// wsldrive shell [<command> [args...]]: wsl.exe in the distro behind the mount
+// holding the current directory, started in the matching Linux directory.
+// Plain `wsl.exe` from W:\proj cannot: it does not know W: is a WSL path.
+int run_shell_command(const std::vector<std::string>& args) {
+  const std::string cwd = current_dir_utf8();
+  const std::vector<wsld::MountRecord> mounts = wsld::tools::active_mounts();
+  auto r = wsld::to_linux_path(cwd, mounts);
+  if (!r) {
+    std::fprintf(stderr, "wsldrive shell: the current directory (%s) is not on an active wsldrive mount\n",
+                 cwd.c_str());
+    return 1;
+  }
+  std::wstring cmd = L"wsl.exe";
+  if (!r->mount->distro.empty()) cmd += L" -d " + quote_win_arg(widen(r->mount->distro));
+  cmd += L" --cd " + quote_win_arg(widen(r->path));
+  std::size_t first = 2;
+  if (first < args.size() && args[first] == "--") ++first;
+  if (first < args.size()) {
+    cmd += L" --";
+    for (std::size_t i = first; i < args.size(); ++i) cmd += L" " + quote_win_arg(widen(args[i]));
+  }
+  cmd.push_back(L'\0');
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    std::fprintf(stderr, "wsldrive shell: could not start wsl.exe (error %lu)\n", ::GetLastError());
+    return 1;
+  }
+  ::CloseHandle(pi.hThread);
+  // Ctrl+C belongs to the shell now; this process only waits for it.
+  ::SetConsoleCtrlHandler(nullptr, TRUE);
+  ::WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  ::GetExitCodeProcess(pi.hProcess, &code);
+  ::CloseHandle(pi.hProcess);
+  return static_cast<int>(code);
+}
 #endif
 
 void usage() {
@@ -153,6 +362,12 @@ void usage() {
       "  wsldrive mount <drive> --distro <name> --wsl-root <path> [--agent <path>] [--port N]\n"
       "                                                       (auto-launch the agent in the distro)\n"
       "     add --hvsocket [--vm-guid <guid>]                 (use the Hyper-V socket transport)\n"
+#endif
+      "  wsldrive path [-w|-u] <path>                         (translate a path across an active mount;\n"
+      "                                                        -w: to Windows, -u: to Linux, default: the other side)\n"
+#ifdef _WIN32
+      "  wsldrive shell [<command> [args...]]                 (wsl.exe in the distro behind the current\n"
+      "                                                        directory's mount, started in the matching directory)\n"
 #endif
       "  wsldrive --version\n"
       ,
@@ -198,6 +413,12 @@ int main(int argc, char** argv) {
     }
   }
   const std::string_view command = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+  const std::vector<std::string> uargs = utf8_args(argc, argv);
+
+  if (command == "path") return run_path_command(uargs);
+#ifdef _WIN32
+  if (command == "shell") return run_shell_command(uargs);
+#endif
 
 #ifdef _WIN32
   // Machine-readable form of doctor's transport probe, for the installer: prints
@@ -414,7 +635,7 @@ int main(int argc, char** argv) {
       usage();
       return 2;
     }
-    const std::string mountpoint = argv[2];
+    const std::string mountpoint = uargs[2];
     std::string connect, listen, distro, wsl_root, agent_path, win_root, win_agent;
     std::string auth_token = wsld::auth_token_from_env();  // inherited for --connect; generated for auto-launch
     std::uint32_t port = 51789;
@@ -426,8 +647,8 @@ int main(int argc, char** argv) {
     bool ntfs_metadata = false;
     std::string vm_guid;
     for (int i = 3; i < argc; ++i) {
-      const std::string_view a = argv[i];
-      auto val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : std::string(); };
+      const std::string_view a = uargs[static_cast<std::size_t>(i)];
+      auto val = [&]() -> std::string { return (i + 1 < argc) ? uargs[static_cast<std::size_t>(++i)] : std::string(); };
       if (a == "--connect")
         connect = val();
       else if (a == "--listen")
@@ -667,6 +888,36 @@ int main(int argc, char** argv) {
       return 1;
     }
     install_mount_signal_handler();
+    // Recorded for `wsldrive path` / `wsldrive shell` while the mount runs, and
+    // removed on the way out. Only when this process knows the far side's root,
+    // i.e. it launched the agent; a bare --connect/--listen mount cannot say.
+    std::optional<wsld::MountRecord> record;
+#ifdef WSLDRIVE_HAVE_WINFSP
+    if (have_distro) {
+      auto mp = wsld::normalize_windows_path(make_absolute(mountpoint));
+      auto far_path = wsld::normalize_linux_path(resolve_wsl_home(distro, wsl_root));
+      if (mp && far_path)
+        record = wsld::MountRecord{.direction = wsld::MountDirection::WslOnWindows,
+                                   .mountpoint = *mp,
+                                   .far_root = *far_path,
+                                   .distro = distro,
+                                   .pid = wsld::tools::current_pid()};
+    }
+#elif !defined(_WIN32)
+    if (!win_root.empty()) {
+      auto mp = wsld::normalize_linux_path(make_absolute(mountpoint));
+      auto far_path = wsld::normalize_windows_path(win_root);
+      const char* wsl_distro = std::getenv("WSL_DISTRO_NAME");
+      if (mp && far_path)
+        record = wsld::MountRecord{.direction = wsld::MountDirection::WindowsOnWsl,
+                                   .mountpoint = *mp,
+                                   .far_root = *far_path,
+                                   .distro = wsl_distro != nullptr ? wsl_distro : "",
+                                   .pid = wsld::tools::current_pid()};
+    }
+#endif
+    std::optional<wsld::tools::MountRegistration> registration;
+    if (record) registration.emplace(*record);
     std::printf("mounted. Ctrl+C to unmount.\n");
 #ifdef _WIN32
     if (notify_changes)

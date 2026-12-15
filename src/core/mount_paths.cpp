@@ -1,0 +1,269 @@
+#include "core/mount_paths.hpp"
+
+#include "core/win_names.hpp"
+
+#include <charconv>
+#include <vector>
+
+namespace wsld {
+namespace {
+
+// An absolute path taken apart: the root ("X:", "\\server\share", "" for '/',
+// "~") and the normalised components below it. Matching and translation work on
+// this form, so a mount root and a path are compared component by component and
+// "/a/bc" is never mistaken for being under "/a/b".
+struct SplitPath {
+  std::string root;
+  std::vector<std::string> comps;
+};
+
+constexpr bool is_win_sep(char c) noexcept { return c == '\\' || c == '/'; }
+constexpr bool is_drive_letter(char c) noexcept { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+constexpr char ascii_upper(char c) noexcept { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c; }
+
+bool iequals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (ascii_upper(a[i]) != ascii_upper(b[i])) return false;
+  return true;
+}
+
+// Appends the components of `rest` (separated by any byte `sep` accepts) to
+// `out`, applying "." and ".." lexically. ".." at the root stays at the root,
+// as it does for a real path walk.
+template <class Sep>
+void push_components(std::string_view rest, Sep sep, std::vector<std::string>& out) {
+  std::size_t i = 0;
+  while (i < rest.size()) {
+    while (i < rest.size() && sep(rest[i])) ++i;
+    std::size_t j = i;
+    while (j < rest.size() && !sep(rest[j])) ++j;
+    const std::string_view comp = rest.substr(i, j - i);
+    i = j;
+    if (comp.empty() || comp == ".") continue;
+    if (comp == "..") {
+      if (!out.empty()) out.pop_back();
+      continue;
+    }
+    out.emplace_back(comp);
+  }
+}
+
+Result<SplitPath> split_windows(std::string_view p) {
+  // The Win32 verbatim prefix in front of a drive path ("\\?\C:\x") adds nothing here.
+  if (p.size() >= 6 && p.substr(0, 4) == "\\\\?\\" && is_drive_letter(p[4]) && p[5] == ':') p.remove_prefix(4);
+  SplitPath out;
+  std::string_view rest;
+  if (p.size() >= 2 && is_drive_letter(p[0]) && p[1] == ':') {
+    if (p.size() > 2 && !is_win_sep(p[2])) return fail(Errc::InvalidPath);  // "C:foo" is drive-relative
+    out.root = {ascii_upper(p[0]), ':'};
+    rest = p.substr(2);
+  } else if (p.size() >= 2 && is_win_sep(p[0]) && is_win_sep(p[1])) {
+    // \\server\share: both parts belong to the root, ".." cannot climb above them.
+    std::vector<std::string> parts;
+    std::size_t i = 2;
+    for (int k = 0; k < 2; ++k) {
+      while (i < p.size() && is_win_sep(p[i])) ++i;
+      std::size_t j = i;
+      while (j < p.size() && !is_win_sep(p[j])) ++j;
+      if (j == i) return fail(Errc::InvalidPath);
+      parts.emplace_back(p.substr(i, j - i));
+      i = j;
+    }
+    out.root = "\\\\" + parts[0] + "\\" + parts[1];
+    rest = p.substr(i);
+  } else {
+    return fail(Errc::InvalidPath);
+  }
+  push_components(rest, is_win_sep, out.comps);
+  return out;
+}
+
+Result<SplitPath> split_linux(std::string_view p) {
+  SplitPath out;
+  std::string_view rest;
+  if (!p.empty() && p[0] == '/') {
+    rest = p.substr(1);
+  } else if (!p.empty() && p[0] == '~' && (p.size() == 1 || p[1] == '/')) {
+    out.root = "~";
+    rest = p.substr(1);
+  } else {
+    return fail(Errc::InvalidPath);
+  }
+  push_components(rest, [](char c) { return c == '/'; }, out.comps);
+  return out;
+}
+
+std::string join_windows(const SplitPath& s) {
+  std::string out = s.root;
+  out.push_back('\\');
+  for (std::size_t i = 0; i < s.comps.size(); ++i) {
+    if (i != 0) out.push_back('\\');
+    out += s.comps[i];
+  }
+  return out;
+}
+
+std::string join_linux(const SplitPath& s) {
+  std::string out = s.root;
+  if (s.comps.empty()) return out.empty() ? std::string("/") : out;
+  for (const std::string& c : s.comps) {
+    out.push_back('/');
+    out += c;
+  }
+  return out;
+}
+
+// Number of components `root` contributes if it is a prefix of `path`, or
+// std::nullopt if it is not. Windows compares without ASCII case.
+std::optional<std::size_t> prefix_len(const SplitPath& root, const SplitPath& path, bool ignore_case) {
+  const auto eq = [&](std::string_view a, std::string_view b) { return ignore_case ? iequals(a, b) : a == b; };
+  if (!eq(root.root, path.root) || root.comps.size() > path.comps.size()) return std::nullopt;
+  for (std::size_t i = 0; i < root.comps.size(); ++i)
+    if (!eq(root.comps[i], path.comps[i])) return std::nullopt;
+  return root.comps.size();
+}
+
+const std::string& windows_root_of(const MountRecord& m) {
+  return m.direction == MountDirection::WslOnWindows ? m.mountpoint : m.far_root;
+}
+const std::string& linux_root_of(const MountRecord& m) {
+  return m.direction == MountDirection::WslOnWindows ? m.far_root : m.mountpoint;
+}
+
+struct Match {
+  const MountRecord* mount = nullptr;
+  std::size_t depth = 0;
+};
+
+// Longest-prefix match of `path` against each mount's root on the same side.
+// Records whose root does not parse are skipped, not fatal: one bad record must
+// not take every other mount's translation down with it.
+template <class RootOf, class Split>
+Match best_match(const SplitPath& path, std::span<const MountRecord> mounts, RootOf root_of, Split split,
+                 bool ignore_case) {
+  Match best;
+  for (const MountRecord& m : mounts) {
+    auto root = split(root_of(m));
+    if (!root) continue;
+    const auto len = prefix_len(*root, path, ignore_case);
+    if (len && (best.mount == nullptr || *len > best.depth)) best = {&m, *len};
+  }
+  return best;
+}
+
+}  // namespace
+
+std::optional<PathStyle> path_style(std::string_view path) noexcept {
+  if (path.size() >= 2 && is_drive_letter(path[0]) && path[1] == ':') return PathStyle::Windows;
+  if (path.size() >= 2 && path[0] == '\\' && path[1] == '\\') return PathStyle::Windows;
+  if (!path.empty() && (path[0] == '/' || (path[0] == '~' && (path.size() == 1 || path[1] == '/'))))
+    return PathStyle::Linux;
+  return std::nullopt;
+}
+
+Result<std::string> normalize_windows_path(std::string_view path) {
+  auto s = split_windows(path);
+  if (!s) return fail(s.error());
+  return join_windows(*s);
+}
+
+Result<std::string> normalize_linux_path(std::string_view path) {
+  auto s = split_linux(path);
+  if (!s) return fail(s.error());
+  return join_linux(*s);
+}
+
+Result<TranslatedPath> to_linux_path(std::string_view windows_path, std::span<const MountRecord> mounts) {
+  auto in = split_windows(windows_path);
+  if (!in) return fail(in.error());
+  const Match m = best_match(*in, mounts, windows_root_of, split_windows, /*ignore_case=*/true);
+  if (m.mount == nullptr) return fail(Errc::NotFound);
+  auto out = split_linux(linux_root_of(*m.mount));
+  if (!out) return fail(Errc::Corrupt);
+  const bool escaped = m.mount->direction == MountDirection::WslOnWindows;
+  for (std::size_t i = m.depth; i < in->comps.size(); ++i) {
+    std::string name = escaped ? unescape_from_windows(in->comps[i]) : in->comps[i];
+    // U+F02F and U+F000 decode to bytes no Linux name can hold; nothing on the
+    // mount is ever shown that way, so such an input names nothing.
+    if (name.find('/') != std::string::npos || name.find('\0') != std::string::npos) return fail(Errc::InvalidPath);
+    out->comps.push_back(std::move(name));
+  }
+  return TranslatedPath{join_linux(*out), m.mount};
+}
+
+Result<TranslatedPath> to_windows_path(std::string_view linux_path, std::span<const MountRecord> mounts) {
+  auto in = split_linux(linux_path);
+  if (!in) return fail(in.error());
+  const Match m = best_match(*in, mounts, linux_root_of, split_linux, /*ignore_case=*/false);
+  if (m.mount == nullptr) return fail(Errc::NotFound);
+  auto out = split_windows(windows_root_of(*m.mount));
+  if (!out) return fail(Errc::Corrupt);
+  const bool escaped = m.mount->direction == MountDirection::WslOnWindows;
+  for (std::size_t i = m.depth; i < in->comps.size(); ++i) {
+    const std::string& name = in->comps[i];
+    // A backslash is a separator on Windows: Direction A drops such names, and
+    // Direction B could never have created one.
+    if (name.find('\\') != std::string::npos) return fail(Errc::InvalidPath);
+    if (escaped)
+      out->comps.push_back(escape_for_windows(name));
+    else if (needs_escaping(name))
+      return fail(Errc::InvalidPath);  // Direction B serves NTFS names verbatim; this one cannot exist there
+    else
+      out->comps.push_back(name);
+  }
+  return TranslatedPath{join_windows(*out), m.mount};
+}
+
+Result<std::string> format_mount_record(const MountRecord& rec) {
+  for (const std::string* f : {&rec.mountpoint, &rec.far_root, &rec.distro})
+    if (f->find_first_of("\r\n") != std::string::npos) return fail(Errc::InvalidArgument);
+  std::string out = "direction=";
+  out += rec.direction == MountDirection::WslOnWindows ? "wsl-on-windows" : "windows-on-wsl";
+  out += "\nmountpoint=" + rec.mountpoint;
+  out += "\nfar_root=" + rec.far_root;
+  out += "\ndistro=" + rec.distro;
+  out += "\npid=" + std::to_string(rec.pid);
+  out += '\n';
+  return out;
+}
+
+Result<MountRecord> parse_mount_record(std::string_view text) {
+  MountRecord rec;
+  bool have_dir = false, have_mp = false, have_root = false, have_pid = false;
+  while (!text.empty()) {
+    const std::size_t nl = text.find('\n');
+    std::string_view line = text.substr(0, nl);
+    text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    const std::size_t eq = line.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view key = line.substr(0, eq);
+    const std::string_view val = line.substr(eq + 1);
+    if (key == "direction") {
+      if (val == "wsl-on-windows")
+        rec.direction = MountDirection::WslOnWindows;
+      else if (val == "windows-on-wsl")
+        rec.direction = MountDirection::WindowsOnWsl;
+      else
+        return fail(Errc::Corrupt);
+      have_dir = true;
+    } else if (key == "mountpoint") {
+      rec.mountpoint = val;
+      have_mp = !val.empty();
+    } else if (key == "far_root") {
+      rec.far_root = val;
+      have_root = !val.empty();
+    } else if (key == "distro") {
+      rec.distro = val;
+    } else if (key == "pid") {
+      const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), rec.pid);
+      if (ec != std::errc{} || ptr != val.data() + val.size()) return fail(Errc::Corrupt);
+      have_pid = true;
+    }
+  }
+  if (!have_dir || !have_mp || !have_root || !have_pid) return fail(Errc::Corrupt);
+  return rec;
+}
+
+}  // namespace wsld

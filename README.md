@@ -275,6 +275,38 @@ Or attach to an agent started on Windows yourself:
 # nothing and would expose a read-write file server to the whole network.
 ```
 
+### Paths across a mount: `wsldrive path` and `wsldrive shell`
+
+`wslpath` does not know about wsldrive drive letters, and `wsl.exe` started from `W:\proj` does not
+land in `/home/me/proj`. `wsldrive path` translates between a path on a running mount and the same
+file on the other side, in either direction:
+
+```powershell
+wsldrive path W:\src\main.cpp             # /home/me/proj/src/main.cpp
+wsldrive path -w /home/me/proj/src        # W:\src
+wsldrive shell                            # wsl.exe in the mount's distro, in the matching directory
+wsldrive shell make test                  # ... or run one command there
+```
+
+```bash
+wsldrive path ~/win/docs/a.txt            # C:\Users\me\docs\a.txt   (Direction B, in WSL)
+wsldrive path -u 'C:\Users\me\docs'       # /home/me/win/docs
+```
+
+`-w` asks for the Windows path and `-u` for the Linux one; without either, you get the side the input
+is not on. Relative paths are taken from the current directory, `..` is resolved lexically, the
+Windows side matches without case, and names stored escaped on the Windows side (a `:` or `?` in an
+ext4 name; see [Semantics](#semantics-ext4--windows)) are decoded on the way to Linux and escaped on
+the way back. The longest matching mount wins.
+
+Each mount records itself while it runs: mountpoint, far-side root, distro and pid, in
+`%LOCALAPPDATA%\wsldrive\mounts\` on Windows and `$XDG_RUNTIME_DIR/wsldrive/mounts` (or
+`~/.local/state/wsldrive/mounts`) in WSL. A clean unmount removes the record, and one left by a
+process that is gone is ignored and cleaned up. So `wsldrive path` sees the mounts made on the side
+it runs on: Direction A mounts on Windows, Direction B mounts in WSL. Only a mount that launched its
+own agent (`--distro` / `--win-root`) knows the far side's root. A bare `--connect` or `--listen`
+mount is not recorded.
+
 ### Enabling the Hyper-V socket transport
 
 WSL2 only routes registered hvsocket services, so once per machine:
@@ -349,7 +381,7 @@ detected (Linux) — so CI and minimal builds are unaffected.
 ## Layout
 
 `src/core` — platform-independent library (metadata tree, string pool, framed protocol, coalescer,
-auth token, ignore rules, name escaping, path utils), all unit-tested. `src/net` — sockets
+auth token, ignore rules, name escaping, path utils, mount path translation), all unit-tested. `src/net` — sockets
 (TCP/vsock/hvsocket) and the framed channel. `src/platform` — watchers and process launchers per OS.
 `src/agent` — the scanner, `RootServer`, and the `RemoteRoot` client. `src/mount` — the FUSE3 mount
 and the `inotify` bridge.

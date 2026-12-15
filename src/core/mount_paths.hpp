@@ -1,0 +1,78 @@
+#pragma once
+
+#include "core/error.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace wsld {
+
+/// Which way a mount points. The two directions differ in which side holds the
+/// mountpoint and in how names are carried across:
+///
+///  - WslOnWindows (Direction A): a WSL directory served as a Windows drive
+///    letter or folder. Names illegal on Windows are shown escaped to U+F0xx
+///    (see core/win_names.hpp), so a Windows path is unescaped on the way to
+///    Linux and a Linux path escaped on the way to Windows.
+///  - WindowsOnWsl (Direction B): a Windows folder mounted inside WSL. Names are
+///    carried verbatim; a Linux name Windows cannot hold has no Windows path.
+enum class MountDirection : std::uint8_t { WslOnWindows, WindowsOnWsl };
+
+/// One active mount, as recorded in the per-user state directory while the
+/// mount runs. Pure data: reading, writing and liveness live in the CLI.
+struct MountRecord {
+  MountDirection direction = MountDirection::WslOnWindows;
+  std::string mountpoint;  // A: "W:" or a Windows folder; B: a Linux directory
+  std::string far_root;    // A: the served WSL path;      B: the served Windows path
+  std::string distro;      // the WSL distro on the Linux side; empty = unknown/default
+  std::uint64_t pid = 0;   // the mounting wsldrive process
+};
+
+enum class PathStyle : std::uint8_t { Windows, Linux };
+
+/// Style of an absolute path: "X:..." or "\\server\share..." is Windows, a
+/// leading '/' or '~' is Linux. std::nullopt for anything relative.
+[[nodiscard]] std::optional<PathStyle> path_style(std::string_view path) noexcept;
+
+/// Lexically normalises an absolute Windows path: '/' becomes '\', repeated
+/// separators and "." collapse, ".." removes the previous component (and stops
+/// at the root), the drive letter is upper-cased. "x:" and "x:/" both give "X:\".
+/// UNC roots ("\\server\share") are kept as a unit. InvalidPath if not absolute.
+[[nodiscard]] Result<std::string> normalize_windows_path(std::string_view path);
+
+/// The same for a Linux path ('/' only; a backslash is an ordinary name byte).
+/// A leading "~" is accepted as an opaque root, for a mount recorded before the
+/// home directory could be resolved. InvalidPath if neither '/' nor '~' leads.
+[[nodiscard]] Result<std::string> normalize_linux_path(std::string_view path);
+
+struct TranslatedPath {
+  std::string path;
+  const MountRecord* mount = nullptr;  // the mount the input fell under
+};
+
+/// Windows path on (or behind) a mount -> the matching Linux path. The mount
+/// whose Windows-side root is the longest prefix wins; the comparison ignores
+/// ASCII case, as NTFS and the WinFsp mount do. NotFound if no mount covers it,
+/// InvalidPath if the input is not an absolute Windows path.
+[[nodiscard]] Result<TranslatedPath> to_linux_path(std::string_view windows_path,
+                                                   std::span<const MountRecord> mounts);
+
+/// Linux path -> Windows path; the inverse of to_linux_path. Case-sensitive.
+/// InvalidPath also when a name cannot exist on the Windows side (Direction B:
+/// any name escape_for_windows would remap; Direction A: a backslash, which the
+/// mount drops).
+[[nodiscard]] Result<TranslatedPath> to_windows_path(std::string_view linux_path,
+                                                     std::span<const MountRecord> mounts);
+
+/// The mount record's on-disk form: a few "key=value" lines. InvalidArgument if
+/// a field holds a line break (it could not be read back).
+[[nodiscard]] Result<std::string> format_mount_record(const MountRecord& rec);
+
+/// Parses format_mount_record's output. Unknown keys are ignored, so a newer
+/// writer does not break an older reader. Corrupt if a required field is missing.
+[[nodiscard]] Result<MountRecord> parse_mount_record(std::string_view text);
+
+}  // namespace wsld

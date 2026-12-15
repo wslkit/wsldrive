@@ -1,0 +1,238 @@
+#include "core/mount_paths.hpp"
+
+#include "core/win_names.hpp"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+namespace wsld {
+namespace {
+
+MountRecord direction_a(std::string drive, std::string wsl_root, std::string distro = "Ubuntu") {
+  return {.direction = MountDirection::WslOnWindows,
+          .mountpoint = std::move(drive),
+          .far_root = std::move(wsl_root),
+          .distro = std::move(distro),
+          .pid = 100};
+}
+
+MountRecord direction_b(std::string dir, std::string win_root) {
+  return {.direction = MountDirection::WindowsOnWsl,
+          .mountpoint = std::move(dir),
+          .far_root = std::move(win_root),
+          .distro = "Ubuntu",
+          .pid = 200};
+}
+
+std::string linux_of(std::string_view win, const std::vector<MountRecord>& m) {
+  auto r = to_linux_path(win, m);
+  return r ? r->path : std::string("<") + to_string(r.error()) + ">";
+}
+
+std::string windows_of(std::string_view lin, const std::vector<MountRecord>& m) {
+  auto r = to_windows_path(lin, m);
+  return r ? r->path : std::string("<") + to_string(r.error()) + ">";
+}
+
+TEST(MountPaths, PathStyle) {
+  EXPECT_EQ(path_style("C:\\x"), PathStyle::Windows);
+  EXPECT_EQ(path_style("w:"), PathStyle::Windows);
+  EXPECT_EQ(path_style("\\\\server\\share"), PathStyle::Windows);
+  EXPECT_EQ(path_style("/home/me"), PathStyle::Linux);
+  EXPECT_EQ(path_style("~"), PathStyle::Linux);
+  EXPECT_EQ(path_style("~/x"), PathStyle::Linux);
+  EXPECT_EQ(path_style("~bob"), std::nullopt);
+  EXPECT_EQ(path_style("relative\\x"), std::nullopt);
+  EXPECT_EQ(path_style(""), std::nullopt);
+}
+
+TEST(MountPaths, NormalizeWindows) {
+  EXPECT_EQ(*normalize_windows_path("w:"), "W:\\");
+  EXPECT_EQ(*normalize_windows_path("w:/"), "W:\\");
+  EXPECT_EQ(*normalize_windows_path("C:/Users//me/./x/"), "C:\\Users\\me\\x");
+  EXPECT_EQ(*normalize_windows_path("C:\\a\\b\\..\\c"), "C:\\a\\c");
+  EXPECT_EQ(*normalize_windows_path("C:\\..\\..\\a"), "C:\\a");  // ".." stops at the root
+  EXPECT_EQ(*normalize_windows_path("\\\\?\\C:\\a"), "C:\\a");
+  EXPECT_EQ(*normalize_windows_path("\\\\srv\\share\\..\\x"), "\\\\srv\\share\\x");
+  EXPECT_FALSE(normalize_windows_path("C:foo"));
+  EXPECT_FALSE(normalize_windows_path("\\\\srv"));
+  EXPECT_FALSE(normalize_windows_path("foo\\bar"));
+  EXPECT_FALSE(normalize_windows_path("/home/x"));
+}
+
+TEST(MountPaths, NormalizeLinux) {
+  EXPECT_EQ(*normalize_linux_path("/"), "/");
+  EXPECT_EQ(*normalize_linux_path("//home///me/./p/"), "/home/me/p");
+  EXPECT_EQ(*normalize_linux_path("/a/b/../../../c"), "/c");
+  EXPECT_EQ(*normalize_linux_path("/a\\b"), "/a\\b");  // a backslash is a name byte on Linux
+  EXPECT_EQ(*normalize_linux_path("~"), "~");
+  EXPECT_EQ(*normalize_linux_path("~/p/../q"), "~/q");
+  EXPECT_FALSE(normalize_linux_path("rel/x"));
+  EXPECT_FALSE(normalize_linux_path("C:\\x"));
+}
+
+TEST(MountPaths, DirectionARoundTrip) {
+  const std::vector<MountRecord> m{direction_a("W:", "/home/me/proj")};
+  EXPECT_EQ(linux_of("W:\\src\\x.cpp", m), "/home/me/proj/src/x.cpp");
+  EXPECT_EQ(linux_of("W:\\", m), "/home/me/proj");
+  EXPECT_EQ(linux_of("W:", m), "/home/me/proj");
+  EXPECT_EQ(linux_of("W:/src/x.cpp", m), "/home/me/proj/src/x.cpp");
+  EXPECT_EQ(windows_of("/home/me/proj/src/x.cpp", m), "W:\\src\\x.cpp");
+  EXPECT_EQ(windows_of("/home/me/proj", m), "W:\\");
+  EXPECT_EQ(windows_of("/home/me/proj/", m), "W:\\");
+  for (const char* p : {"/home/me/proj/a/b/c", "/home/me/proj/x"})
+    EXPECT_EQ(linux_of(windows_of(p, m), m), p);
+}
+
+TEST(MountPaths, DirectionBRoundTrip) {
+  const std::vector<MountRecord> m{direction_b("/home/me/win", "C:/Users/me")};
+  EXPECT_EQ(windows_of("/home/me/win/docs/a.txt", m), "C:\\Users\\me\\docs\\a.txt");
+  EXPECT_EQ(windows_of("/home/me/win", m), "C:\\Users\\me");
+  EXPECT_EQ(linux_of("C:\\Users\\me\\docs\\a.txt", m), "/home/me/win/docs/a.txt");
+  EXPECT_EQ(linux_of("c:\\users\\ME", m), "/home/me/win");
+  for (const char* p : {"C:\\Users\\me\\docs\\a.txt", "C:\\Users\\me\\x"})
+    EXPECT_EQ(windows_of(linux_of(p, m), m), p);
+}
+
+TEST(MountPaths, DriveLetterAndWindowsPrefixIgnoreCase) {
+  const std::vector<MountRecord> m{direction_a("w:", "/srv"), direction_a("C:\\Mnt\\Src", "/data", "Debian")};
+  EXPECT_EQ(linux_of("W:\\a", m), "/srv/a");
+  EXPECT_EQ(linux_of("w:\\a", m), "/srv/a");
+  EXPECT_EQ(linux_of("c:\\mnt\\SRC\\Readme.md", m), "/data/Readme.md");  // tail keeps its case
+  EXPECT_EQ(windows_of("/srv/a", m), "W:\\a");                            // the drive is upper-cased
+  // Linux stays case-sensitive.
+  EXPECT_EQ(windows_of("/SRV/a", m), "<not found>");
+}
+
+TEST(MountPaths, EscapedNamesRoundTripInDirectionA) {
+  const std::vector<MountRecord> m{direction_a("W:", "/home/me/proj")};
+  const std::string raw = "/home/me/proj/odd:dir/what?.txt/trail.";
+  const std::string win = windows_of(raw, m);
+  EXPECT_EQ(win, "W:\\" + escape_for_windows("odd:dir") + "\\" + escape_for_windows("what?.txt") + "\\" +
+                     escape_for_windows("trail."));
+  EXPECT_EQ(win.find(':', 2), std::string::npos);  // nothing illegal left past the drive
+  EXPECT_EQ(win.find('?'), std::string::npos);
+  EXPECT_EQ(linux_of(win, m), raw);
+  // A user who types the raw character gets the same Linux name.
+  EXPECT_EQ(linux_of("W:\\what?.txt", m), "/home/me/proj/what?.txt");
+  // A backslash cannot be shown on Windows: the mount drops such names.
+  EXPECT_EQ(windows_of("/home/me/proj/a\\b", m), "<invalid path>");
+}
+
+TEST(MountPaths, DirectionBCarriesNamesVerbatim) {
+  const std::vector<MountRecord> m{direction_b("/mnt/w", "D:\\work")};
+  const std::string pua_name = escape_for_windows("a:b");  // e.g. a file WSL's drvfs created
+  EXPECT_EQ(linux_of("D:\\work\\" + pua_name, m), "/mnt/w/" + pua_name);
+  EXPECT_EQ(windows_of("/mnt/w/" + pua_name, m), "D:\\work\\" + pua_name);
+  // A Linux name Windows cannot hold has no Windows path.
+  EXPECT_EQ(windows_of("/mnt/w/a:b", m), "<invalid path>");
+  EXPECT_EQ(windows_of("/mnt/w/trailing.", m), "<invalid path>");
+}
+
+TEST(MountPaths, SpacesSurvive) {
+  const std::vector<MountRecord> a{direction_a("W:", "/home/me/My Projects")};
+  EXPECT_EQ(linux_of("W:\\Some Dir\\a b.txt", a), "/home/me/My Projects/Some Dir/a b.txt");
+  EXPECT_EQ(windows_of("/home/me/My Projects/Some Dir/a b.txt", a), "W:\\Some Dir\\a b.txt");
+  // A trailing space is illegal on Windows and travels escaped.
+  EXPECT_EQ(windows_of("/home/me/My Projects/x ", a), "W:\\" + escape_for_windows("x "));
+  EXPECT_EQ(linux_of(windows_of("/home/me/My Projects/x ", a), a), "/home/me/My Projects/x ");
+
+  const std::vector<MountRecord> b{direction_b("/home/me/win docs", "C:\\Users\\me\\My Documents")};
+  EXPECT_EQ(windows_of("/home/me/win docs/a b", b), "C:\\Users\\me\\My Documents\\a b");
+  EXPECT_EQ(linux_of("C:\\Users\\me\\My Documents\\a b", b), "/home/me/win docs/a b");
+}
+
+TEST(MountPaths, OutsideEveryMountIsNotFound) {
+  const std::vector<MountRecord> m{direction_a("W:", "/home/me/proj"), direction_b("/mnt/w", "D:\\work")};
+  EXPECT_EQ(to_linux_path("X:\\a", m).error(), Errc::NotFound);
+  EXPECT_EQ(to_linux_path("D:\\workspace", m).error(), Errc::NotFound);  // a sibling, not a child
+  EXPECT_EQ(to_windows_path("/home/me/project", m).error(), Errc::NotFound);
+  EXPECT_EQ(to_windows_path("/home/me", m).error(), Errc::NotFound);
+  EXPECT_EQ(to_windows_path("/x", std::vector<MountRecord>{}).error(), Errc::NotFound);
+  EXPECT_EQ(to_linux_path("relative", m).error(), Errc::InvalidPath);
+  EXPECT_EQ(to_windows_path("W:\\a", m).error(), Errc::InvalidPath);
+}
+
+TEST(MountPaths, LongestPrefixWins) {
+  // Order must not matter: the deepest root that covers the path is chosen.
+  const std::vector<MountRecord> m{direction_b("/mnt", "C:\\"), direction_b("/mnt/deep/er", "E:\\x"),
+                                   direction_b("/mnt/deep", "D:\\y")};
+  EXPECT_EQ(windows_of("/mnt/deep/er/f", m), "E:\\x\\f");
+  EXPECT_EQ(windows_of("/mnt/deep/f", m), "D:\\y\\f");
+  EXPECT_EQ(windows_of("/mnt/deeper/f", m), "C:\\deeper\\f");
+  EXPECT_EQ(windows_of("/mnt/f", m), "C:\\f");
+  auto r = to_windows_path("/mnt/deep/er", m);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->mount, &m[1]);
+
+  const std::vector<MountRecord> w{direction_a("C:\\mnt", "/a"), direction_a("C:\\mnt\\inner", "/b")};
+  EXPECT_EQ(linux_of("C:\\MNT\\Inner\\z", w), "/b/z");
+  EXPECT_EQ(linux_of("C:\\mnt\\innerx\\z", w), "/a/innerx/z");
+}
+
+TEST(MountPaths, DotDotIsResolvedBeforeMatching) {
+  const std::vector<MountRecord> m{direction_a("W:", "/home/me/proj")};
+  EXPECT_EQ(linux_of("W:\\a\\..\\b\\.\\c", m), "/home/me/proj/b/c");
+  EXPECT_EQ(linux_of("W:\\..\\..\\b", m), "/home/me/proj/b");  // cannot climb out of a drive
+  EXPECT_EQ(windows_of("/home/me/proj/a/../b", m), "W:\\b");
+  // On the Linux side ".." can leave the mount, and then the path is not on it.
+  EXPECT_EQ(windows_of("/home/me/proj/../other", m), "<not found>");
+  EXPECT_EQ(windows_of("/home/me/other/../proj/x", m), "W:\\x");
+}
+
+TEST(MountPaths, UnresolvedHomeRoot) {
+  const std::vector<MountRecord> m{direction_a("W:", "~/proj")};
+  EXPECT_EQ(linux_of("W:\\a", m), "~/proj/a");
+  EXPECT_EQ(windows_of("~/proj/a", m), "W:\\a");
+}
+
+TEST(MountPaths, UncWindowsRoot) {
+  const std::vector<MountRecord> m{direction_b("/mnt/share", "\\\\nas\\media")};
+  EXPECT_EQ(windows_of("/mnt/share/a", m), "\\\\nas\\media\\a");
+  EXPECT_EQ(linux_of("\\\\NAS\\Media\\a", m), "/mnt/share/a");
+}
+
+TEST(MountPaths, RecordRoundTrip) {
+  const MountRecord rec = direction_a("W:", "/home/me/My Projects", "Ubuntu-24.04");
+  auto text = format_mount_record(rec);
+  ASSERT_TRUE(text);
+  auto back = parse_mount_record(*text);
+  ASSERT_TRUE(back);
+  EXPECT_EQ(back->direction, rec.direction);
+  EXPECT_EQ(back->mountpoint, rec.mountpoint);
+  EXPECT_EQ(back->far_root, rec.far_root);
+  EXPECT_EQ(back->distro, rec.distro);
+  EXPECT_EQ(back->pid, rec.pid);
+
+  const MountRecord b = direction_b("/home/me/win", "C:\\Users\\me");
+  auto bt = parse_mount_record(*format_mount_record(b));
+  ASSERT_TRUE(bt);
+  EXPECT_EQ(bt->direction, MountDirection::WindowsOnWsl);
+  EXPECT_EQ(bt->far_root, "C:\\Users\\me");
+}
+
+TEST(MountPaths, RecordParsingIsStrictWhereItMatters) {
+  // CRLF (a file edited on Windows) and unknown keys are fine.
+  auto r = parse_mount_record("direction=wsl-on-windows\r\nmountpoint=W:\r\nfar_root=/x\r\npid=7\r\nfuture=1\r\n");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->mountpoint, "W:");
+  EXPECT_EQ(r->pid, 7u);
+  EXPECT_TRUE(r->distro.empty());
+  EXPECT_EQ(parse_mount_record("mountpoint=W:\nfar_root=/x\npid=7\n").error(), Errc::Corrupt);
+  EXPECT_EQ(parse_mount_record("direction=sideways\nmountpoint=W:\nfar_root=/x\npid=7\n").error(), Errc::Corrupt);
+  EXPECT_EQ(parse_mount_record("direction=wsl-on-windows\nmountpoint=W:\nfar_root=/x\npid=7x\n").error(),
+            Errc::Corrupt);
+  EXPECT_EQ(parse_mount_record("").error(), Errc::Corrupt);
+  MountRecord bad = direction_a("W:", "/a\nb");
+  EXPECT_EQ(format_mount_record(bad).error(), Errc::InvalidArgument);
+}
+
+TEST(MountPaths, BadRecordDoesNotHideGoodOnes) {
+  const std::vector<MountRecord> m{direction_a("not a path", "/x"), direction_a("W:", "/home/me")};
+  EXPECT_EQ(linux_of("W:\\a", m), "/home/me/a");
+}
+
+}  // namespace
+}  // namespace wsld
