@@ -4,6 +4,14 @@
 
 ### Added
 
+- **`git status` asks the mount what changed (`wsldrive fsmonitor --install`).** The mount is
+  git's fsmonitor hook: it journals every path it changes and every change the agent reports, and
+  git checks only those. On a Direction B mount a 10,000-file repository's `git status` went from
+  **127 to 16 ms**. Output is identical, and any gap in what the mount knows makes it answer
+  "everything", so git scans as before. On a Direction A drive it does not pay off at that size
+  (77 → 111 ms: git for Windows' directory listing is already fast, and the hook's start-up costs
+  more), and `--install` says so. The settings are included only for git that sees the repository
+  through the mount, so git on the far side is unaffected. See README, "Faster `git status`" (#127).
 - **File changes made on the Windows side now fire `inotify` inside WSL.** A Direction B mount
   delivers far-side changes to ordinary Linux watchers, so `vite`, `nodemon`, `tsc --watch`,
   `jest --watch`, `air` and `cargo-watch` react to an edit made from a Windows editor. Watchers need
@@ -95,6 +103,11 @@
 
 ### Fixed
 
+- **A directory's mtime changes when an entry is added or removed through a mount.** The mirror
+  left the parent's mtime alone until the watcher reported the real one, and gave a new directory
+  mtime 0. git's untracked cache trusts an unchanged directory stat, so
+  `git update-index --test-untracked-cache` failed on every mount and git kept the cache off. It now
+  passes in both directions (#127).
 - **git on a Direction B mount no longer fails at random under load.** About 1 git command in 4
   failed on a busy 2-core machine, with "unknown error occurred while reading the configuration
   files", "index file smaller than expected", "unable to get current working directory" or a missing

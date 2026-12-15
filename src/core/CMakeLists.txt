@@ -1,5 +1,6 @@
 add_library(wsldrive_core STATIC
   auth_token.cpp
+  change_journal.cpp
   coalescer.cpp
   hash.cpp
   ignore.cpp

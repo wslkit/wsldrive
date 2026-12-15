@@ -4,6 +4,7 @@
 //   wsldrive fetch --connect tcp://127.0.0.1:7788 [--watch] [--read <path>] [--lookups N]
 //   wsldrive fetch --listen hv://7788          (wait for the WSL2 agent to dial in)
 #include "agent/client.hpp"
+#include "agent/fsmonitor.hpp"
 #include "core/auth_token.hpp"
 #include "core/mount_paths.hpp"
 #include "net/frame_channel.hpp"
@@ -17,6 +18,9 @@
 
 #include <windows.h>
 #include <shellapi.h>
+
+#include <fcntl.h>
+#include <io.h>
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
 #include "mount/fuse_mount.hpp"
@@ -36,6 +40,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include "core/version.hpp"
 
@@ -370,6 +375,8 @@ void usage() {
       "  wsldrive shell [<command> [args...]]                 (wsl.exe in the distro behind the current\n"
       "                                                        directory's mount, started in the matching directory)\n"
 #endif
+      "  wsldrive fsmonitor --install | --uninstall            (in a git repository on a mount: git status\n"
+      "                                                        asks the mount what changed instead of scanning)\n"
       "  wsldrive --version\n"
       ,
       stderr);
@@ -402,6 +409,199 @@ void install_mount_signal_handler() {
 
 }  // namespace
 
+namespace {
+
+// --- git fsmonitor (#127) ----------------------------------------------------
+
+std::string current_dir_any() {
+#ifdef _WIN32
+  return current_dir_utf8();
+#else
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  return ec ? std::string() : cwd.string();
+#endif
+}
+
+// This executable's own path, '/'-separated, for the hook script to call back.
+std::string self_path() {
+#ifdef _WIN32
+  std::wstring buf(32768, L'\0');
+  const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+  if (n == 0 || n >= buf.size()) return {};
+  buf.resize(n);
+  std::string s = wsld::platform::win::to_utf8(buf);
+  std::replace(s.begin(), s.end(), '\\', '/');
+  return s;
+#else
+  std::error_code ec;
+  const auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+  return ec ? std::string() : p.string();
+#endif
+}
+
+// Runs a git command in the current directory; its trimmed stdout lines, or
+// nullopt if it failed.
+std::optional<std::vector<std::string>> run_git(const std::string& args) {
+#ifdef _WIN32
+  std::FILE* pipe = ::_popen(("git " + args + " 2>NUL").c_str(), "r");
+#else
+  std::FILE* pipe = ::popen(("git " + args + " 2>/dev/null").c_str(), "r");
+#endif
+  if (pipe == nullptr) return std::nullopt;
+  std::string out;
+  char buf[1024];
+  while (std::fgets(buf, sizeof(buf), pipe) != nullptr) out += buf;
+#ifdef _WIN32
+  if (::_pclose(pipe) != 0) return std::nullopt;
+#else
+  if (::pclose(pipe) != 0) return std::nullopt;
+#endif
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  while (start < out.size()) {
+    std::size_t nl = out.find('\n', start);
+    if (nl == std::string::npos) nl = out.size();
+    std::string line = out.substr(start, nl - start);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(std::move(line));
+    start = nl + 1;
+  }
+  return lines;
+}
+
+// How git should start this program as its hook: the path, or on Windows its
+// 8.3 short form when the path has spaces. git runs a hook path free of shell
+// characters directly, and anything else through `sh -c`, which costs ~50 ms
+// on Windows - as much as the whole `git status` it is meant to speed up.
+std::string hook_command() {
+  std::string self = self_path();
+#ifdef _WIN32
+  if (self.find(' ') != std::string::npos) {
+    const std::wstring wide = widen(self);
+    std::wstring shrt(32768, L'\0');
+    const DWORD n = ::GetShortPathNameW(wide.c_str(), shrt.data(), static_cast<DWORD>(shrt.size()));
+    if (n != 0 && n < shrt.size()) {
+      shrt.resize(n);
+      std::string s = wsld::platform::win::to_utf8(shrt);
+      std::replace(s.begin(), s.end(), '\\', '/');
+      if (s.find(' ') == std::string::npos) return s;
+    }
+  }
+#endif
+  // Still works with spaces, through the shell.
+  return self.find(' ') == std::string::npos ? self : "\"" + self + "\"";
+}
+
+// `wsldrive fsmonitor --install | --uninstall`, in the repository holding the
+// current directory. The settings live in .git/wsldrive-fsmonitor.config,
+// pulled into the repository's config only for git that reaches the
+// repository through the mount (an includeIf on the git dir as it is seen
+// from there). git on the far side - in WSL on the ext4 tree, or on Windows
+// on the NTFS folder - sees another git dir and never loads it, so it neither
+// tries to run a program of the other OS nor asks a mount it is not using.
+int install_fsmonitor(bool install) {
+  const std::string cwd = current_dir_any();
+  const std::vector<wsld::MountRecord> mounts = wsld::tools::active_mounts();  // where->mount points in here
+  auto where = wsld::mount_relative(cwd, mounts);
+  if (install && (!where || where->mount->control.empty())) {
+    std::fprintf(stderr,
+                 "wsldrive fsmonitor: %s is not on an active wsldrive mount (or the mount predates this version)\n",
+                 cwd.c_str());
+    return 1;
+  }
+  auto info = run_git("rev-parse --show-toplevel --absolute-git-dir");
+  if (!info || info->size() < 2) {
+    std::fprintf(stderr, "wsldrive fsmonitor: %s is not inside a git working tree\n", cwd.c_str());
+    return 1;
+  }
+  const std::string& top = (*info)[0];
+  const std::string& git_dir = (*info)[1];
+  const std::string settings = git_dir + "/wsldrive-fsmonitor.config";
+  const std::string section = "includeIf.gitdir" + std::string(where && where->mount->direction ==
+                                                                              wsld::MountDirection::WslOnWindows
+                                                                          ? "/i"
+                                                                          : "") +
+                              ":" + git_dir;
+  if (git_dir.find('"') != std::string::npos) {
+    std::fprintf(stderr, "wsldrive fsmonitor: unsupported git directory %s\n", git_dir.c_str());
+    return 1;
+  }
+
+  (void)run_git("config --local --remove-section \"" + section + "\"");  // a previous install, if any
+  if (!install) {
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(settings), ec);
+    std::printf("removed the fsmonitor hook from %s\n", top.c_str());
+    return 0;
+  }
+  const std::string hook = hook_command();
+  if (hook.empty() || hook.find('\'') != std::string::npos) {
+    std::fprintf(stderr, "wsldrive fsmonitor: cannot determine this program's path\n");
+    return 1;
+  }
+  const std::string file = "--file \"" + settings + "\" ";
+  const std::string quoted_hook = hook.front() == '"' ? "\"\\" + hook.substr(0, hook.size() - 1) + "\\\"\"" : hook;
+  if (!run_git("config " + file + "core.fsmonitor " + quoted_hook) ||
+      !run_git("config " + file + "core.fsmonitorHookVersion 2") ||
+      !run_git("config " + file + "core.untrackedCache true") ||
+      !run_git("config --local \"" + section + ".path\" wsldrive-fsmonitor.config")) {
+    std::fprintf(stderr, "wsldrive fsmonitor: git config failed\n");
+    return 1;
+  }
+  std::printf("git status in %s now asks the mount what changed (core.fsmonitor = %s)\n", top.c_str(), hook.c_str());
+  if (where->mount->direction == wsld::MountDirection::WslOnWindows)
+    std::printf(
+        "note: on a Windows drive, git for Windows already lists each directory in one call, so the\n"
+        "      hook mostly adds its own start-up (~35 ms per git status; measured 77 -> 111 ms on a\n"
+        "      10,000-file repository). It pays off in much larger repositories. To undo:\n"
+        "      wsldrive fsmonitor --uninstall\n");
+  return 0;
+}
+
+// git's core.fsmonitor hook, protocol v2: `wsldrive 2 <token>`, which is how
+// git calls the program it is configured with. Prints the mount's token for
+// "now", a NUL, then every path changed since `token` under the repository,
+// each NUL-terminated; "/" alone when that is not known. Any failure exits
+// non-zero without output, and git falls back to a full scan: never worse
+// than having no hook.
+int run_fsmonitor_hook(std::string_view version, std::string_view token) {
+  if (version != "2") return 1;  // v1 asks with a timestamp, which a mount cannot answer
+  const std::vector<wsld::MountRecord> mounts = wsld::tools::active_mounts();
+  auto where = wsld::mount_relative(current_dir_any(), mounts);
+  if (!where || where->mount->control.empty() || where->mount->control_key.empty()) return 1;
+  auto ep = wsld::net::Endpoint::parse(where->mount->control);
+  if (!ep) return 1;
+  auto c = wsld::agent::query_fsmonitor(*ep, where->mount->control_key, token, where->rel);
+  if (!c) return 1;
+#ifdef _WIN32
+  (void)::_setmode(::_fileno(stdout), _O_BINARY);
+#endif
+  std::string out = c->token;
+  out.push_back('\0');
+  if (c->everything) {
+    out += "/";
+    out.push_back('\0');
+  } else {
+    for (const std::string& p : c->paths) {
+      out += wsld::local_spelling(*where->mount, p);
+      out.push_back('\0');
+    }
+  }
+  return std::fwrite(out.data(), 1, out.size(), stdout) == out.size() && std::fflush(stdout) == 0 ? 0 : 1;
+}
+
+// wsldrive fsmonitor (--install | --uninstall | <version> <token>)
+int run_fsmonitor_command(const std::vector<std::string>& args) {
+  if (args.size() >= 3 && (args[2] == "--install" || args[2] == "--uninstall"))
+    return install_fsmonitor(args[2] == "--install");
+  if (args.size() >= 3) return run_fsmonitor_hook(args[2], args.size() >= 4 ? args[3] : std::string());
+  std::fprintf(stderr, "usage: wsldrive fsmonitor --install | --uninstall   (in a git repository on a mount)\n");
+  return 2;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
   // Answered before anything else, so it still works on a machine where the
   // rest of the environment (WinFsp, a distro, a reachable agent) is not set
@@ -417,6 +617,9 @@ int main(int argc, char** argv) {
   const std::vector<std::string> uargs = utf8_args(argc, argv);
 
   if (command == "path") return run_path_command(uargs);
+  if (command == "fsmonitor") return run_fsmonitor_command(uargs);
+  // How git calls its core.fsmonitor program: `<program> <version> <token>`.
+  if (command == "1" || command == "2") return run_fsmonitor_hook(command, argc >= 3 ? uargs[2] : std::string());
 #ifdef _WIN32
   if (command == "shell") return run_shell_command(uargs);
 #endif
@@ -959,7 +1162,9 @@ int main(int argc, char** argv) {
                                    .mountpoint = *mp,
                                    .far_root = *far_path,
                                    .distro = distro,
-                                   .pid = wsld::tools::current_pid()};
+                                   .pid = wsld::tools::current_pid(),
+                                   .control = {},
+                                   .control_key = {}};
     }
 #elif !defined(_WIN32)
     if (!win_root.empty()) {
@@ -971,9 +1176,25 @@ int main(int argc, char** argv) {
                                    .mountpoint = *mp,
                                    .far_root = *far_path,
                                    .distro = wsl_distro != nullptr ? wsl_distro : "",
-                                   .pid = wsld::tools::current_pid()};
+                                   .pid = wsld::tools::current_pid(),
+                                   .control = {},
+                                   .control_key = {}};
     }
 #endif
+    // git's fsmonitor hook (`wsldrive fsmonitor`) finds the mount through its
+    // record and asks it what changed (#127). Without a record nothing could
+    // find it, so it is not started.
+    std::unique_ptr<wsld::agent::FsmonitorServer> fsmonitor;
+    if (record) {
+      std::string key = wsld::generate_auth_token();
+      if (!key.empty()) {
+        if (auto s = wsld::agent::FsmonitorServer::start(root.changes(), key)) {
+          fsmonitor = std::move(*s);
+          record->control = fsmonitor->endpoint().to_string();
+          record->control_key = std::move(key);
+        }
+      }
+    }
     std::optional<wsld::tools::MountRegistration> registration;
     if (record) registration.emplace(*record);
     std::printf("mounted. Ctrl+C to unmount.\n");

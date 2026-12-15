@@ -15,7 +15,9 @@ MountRecord direction_a(std::string drive, std::string wsl_root, std::string dis
           .mountpoint = std::move(drive),
           .far_root = std::move(wsl_root),
           .distro = std::move(distro),
-          .pid = 100};
+          .pid = 100,
+          .control = {},
+          .control_key = {}};
 }
 
 MountRecord direction_b(std::string dir, std::string win_root) {
@@ -23,7 +25,9 @@ MountRecord direction_b(std::string dir, std::string win_root) {
           .mountpoint = std::move(dir),
           .far_root = std::move(win_root),
           .distro = "Ubuntu",
-          .pid = 200};
+          .pid = 200,
+          .control = {},
+          .control_key = {}};
 }
 
 std::string linux_of(std::string_view win, const std::vector<MountRecord>& m) {
@@ -211,6 +215,65 @@ TEST(MountPaths, RecordRoundTrip) {
   ASSERT_TRUE(bt);
   EXPECT_EQ(bt->direction, MountDirection::WindowsOnWsl);
   EXPECT_EQ(bt->far_root, "C:\\Users\\me");
+}
+
+TEST(MountPaths, RecordCarriesTheFsmonitorControlEndpoint) {
+  MountRecord rec = direction_a("W:\\", "/home/u/src");
+  rec.control = "tcp://127.0.0.1:50123";
+  rec.control_key = "0123abcd";
+  auto text = format_mount_record(rec);
+  ASSERT_TRUE(text.has_value());
+  auto back = parse_mount_record(*text);
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back->control, rec.control);
+  EXPECT_EQ(back->control_key, rec.control_key);
+  // A record without them (an older mount) still parses, with no endpoint.
+  auto plain = parse_mount_record(*format_mount_record(direction_a("W:\\", "/home/u/src")));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_TRUE(plain->control.empty());
+  EXPECT_TRUE(plain->control_key.empty());
+  rec.control_key = "a\nb";
+  EXPECT_FALSE(format_mount_record(rec).has_value());
+}
+
+TEST(MountPaths, MountRelativeSpellsThePathTheWayTheFarSideDoes) {
+  const std::vector<MountRecord> m{direction_a("W:\\", "/home/u/src"), direction_a("X:\\deep", "/srv"),
+                                   direction_b("/mnt/w", "C:\\Users\\u")};
+  const std::string odd = escape_for_windows("a:b");
+  ASSERT_NE(odd, "a:b");
+
+  auto a = mount_relative("w:\\proj\\" + odd + "\\x.c", m);  // the drive letter's case does not matter
+  ASSERT_TRUE(a.has_value());
+  EXPECT_EQ(a->mount, &m[0]);
+  EXPECT_EQ(a->rel, "proj/a:b/x.c");
+  auto root = mount_relative("W:\\", m);
+  ASSERT_TRUE(root.has_value());
+  EXPECT_EQ(root->rel, "");
+  auto folder = mount_relative("X:\\deep\\repo", m);
+  ASSERT_TRUE(folder.has_value());
+  EXPECT_EQ(folder->mount, &m[1]);
+  EXPECT_EQ(folder->rel, "repo");
+
+  auto b = mount_relative("/mnt/w/repo/a:b", m);  // Direction B names are verbatim
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(b->mount, &m[2]);
+  EXPECT_EQ(b->rel, "repo/a:b");
+
+  // Only mountpoints count: the far side of a mount is not on it.
+  EXPECT_EQ(mount_relative("/home/u/src/proj", m).error(), Errc::NotFound);
+  EXPECT_EQ(mount_relative("C:\\Users\\u\\repo", m).error(), Errc::NotFound);
+  EXPECT_EQ(mount_relative("Y:\\repo", m).error(), Errc::NotFound);
+  EXPECT_EQ(mount_relative("relative\\path", m).error(), Errc::InvalidPath);
+}
+
+TEST(MountPaths, LocalSpellingEscapesOnlyForADirectionADrive) {
+  const MountRecord a = direction_a("W:\\", "/home/u/src");
+  const MountRecord b = direction_b("/mnt/w", "C:\\Users\\u");
+  const std::string odd = escape_for_windows("a:b");
+  EXPECT_EQ(local_spelling(a, "dir/a:b/f"), "dir/" + odd + "/f");
+  EXPECT_EQ(local_spelling(a, "dir/a:b/"), "dir/" + odd + "/");  // a subtree keeps its slash
+  EXPECT_EQ(local_spelling(a, "plain/name.txt"), "plain/name.txt");
+  EXPECT_EQ(local_spelling(b, "dir/a:b/f"), "dir/a:b/f");
 }
 
 TEST(MountPaths, RecordParsingIsStrictWhereItMatters) {

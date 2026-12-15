@@ -32,7 +32,18 @@ constexpr bool is_idempotent(proto::MsgType t) noexcept {
 }
 }  // namespace
 
-RemoteRoot::RemoteRoot(std::unique_ptr<net::FrameChannel> ch) : ch_(std::move(ch)) {}
+namespace {
+// Names this client's change tokens: another mount, or this one after a
+// restart, must never accept them. Random, or the clock without entropy.
+std::string journal_instance() {
+  std::string id = generate_auth_token().substr(0, 16);
+  if (id.empty()) id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  return id;
+}
+}  // namespace
+
+RemoteRoot::RemoteRoot(std::unique_ptr<net::FrameChannel> ch)
+    : ch_(std::move(ch)), journal_(journal_instance()) {}
 
 RemoteRoot::~RemoteRoot() { close(); }
 
@@ -192,6 +203,8 @@ Result<void> RemoteRoot::fetch_snapshot(std::chrono::milliseconds timeout) {
   {
     std::unique_lock lock(tree_mu_);
     if (auto res = tree_.load_snapshot(entries); !res) return res;
+    // A new tree: what changed since any earlier token is no longer known.
+    journal_.reset();
     // The agent stamped the snapshot with its generation before scanning, so a
     // batch with a higher generation describes a change the scan may have
     // missed; one at or below it is already in the snapshot.
@@ -399,6 +412,15 @@ std::int64_t RemoteRoot::bump_mtime(std::int64_t previous) noexcept {
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
   return std::max(now, previous + 1);  // strictly newer even if the clock steps back
+}
+
+void RemoteRoot::touch_parent(std::string_view path) {
+  const std::string norm = normalize_path(path);
+  const auto id = tree_.lookup(split_parent(norm).first, mode());
+  if (!id || !tree_.node(*id).is_dir()) return;
+  Attributes a = tree_.node(*id).attr;
+  a.mtime_ns = bump_mtime(a.mtime_ns);
+  (void)tree_.set_attributes(*id, a);
 }
 
 RemoteRoot::ReadTarget RemoteRoot::resolve_for_read(std::string_view path) const {
@@ -939,10 +961,23 @@ RemoteRoot::MutationGuard::MutationGuard(RemoteRoot& root, std::string_view a, s
   std::unique_lock lock(root_.tree_mu_);
   ++root_.inflight_mutations_[a_];
   if (!b_.empty()) ++root_.inflight_mutations_[b_];
+  // Journalled before the change is made and again once it is done, so a git
+  // status that asks in between cannot take a token that hides it (#127). A
+  // directory renamed or removed takes its whole subtree with it.
+  const auto is_dir = [&](const std::string& p) {
+    const auto id = root_.tree_.lookup(p, root_.mode());
+    return id && root_.tree_.node(*id).is_dir();
+  };
+  a_dir_ = is_dir(a_);
+  b_dir_ = a_dir_ || (!b_.empty() && is_dir(b_));
+  root_.journal_.record(a_, a_dir_);
+  if (!b_.empty()) root_.journal_.record(b_, b_dir_);
 }
 
 RemoteRoot::MutationGuard::~MutationGuard() {
   std::unique_lock lock(root_.tree_mu_);
+  root_.journal_.record(a_, a_dir_);
+  if (!b_.empty()) root_.journal_.record(b_, b_dir_);
   for (const std::string* p : {&a_, &b_}) {
     if (p->empty()) continue;
     if (const auto it = root_.inflight_mutations_.find(*p); it != root_.inflight_mutations_.end() && --it->second == 0)
@@ -978,6 +1013,7 @@ Result<void> RemoteRoot::create_file(std::string_view path, std::uint32_t mode, 
   if (!gen) return fail(gen.error());
   std::unique_lock lock(tree_mu_);
   (void)tree_.upsert_path(path, *attr);
+  touch_parent(path);
   note_mutation(path, *gen);
   return {};
 }
@@ -1079,7 +1115,8 @@ Result<void> RemoteRoot::mkdir(std::string_view path, std::uint32_t mode, std::c
   auto gen = take_ack(r);
   if (!gen) return fail(gen.error());
   std::unique_lock lock(tree_mu_);
-  (void)tree_.upsert_path(path, Attributes{.size = 0, .mtime_ns = 0, .mode = mode, .kind = NodeKind::Directory});
+  (void)tree_.upsert_path(path, Attributes{.size = 0, .mtime_ns = bump_mtime(0), .mode = mode, .kind = NodeKind::Directory});
+  touch_parent(path);
   note_mutation(path, *gen);
   return {};
 }
@@ -1098,6 +1135,7 @@ Result<void> RemoteRoot::unlink(std::string_view path, std::chrono::milliseconds
   drop_cached(path);
   std::unique_lock lock(tree_mu_);
   (void)tree_.remove_path(path, mode());
+  touch_parent(path);
   note_mutation(path, *gen);
   return {};
 }
@@ -1116,6 +1154,7 @@ Result<void> RemoteRoot::rmdir(std::string_view path, std::chrono::milliseconds 
   drop_cached_prefix(path);  // the directory's whole subtree leaves the cache with it
   std::unique_lock lock(tree_mu_);
   (void)tree_.remove_path(path, mode());
+  touch_parent(path);
   note_mutation(path, *gen);
   return {};
 }
@@ -1150,6 +1189,8 @@ Result<void> RemoteRoot::rename(std::string_view from, std::string_view to, std:
   std::unique_lock lock(tree_mu_);
   note_mutation(nfrom, *gen);
   note_mutation(nto, *gen);
+  touch_parent(nfrom);
+  touch_parent(nto);
   const auto id = tree_.lookup(nfrom, mode());
   // A rename replaces whatever was at the destination - unless the destination
   // resolves to the source itself, which is what a case-only rename (`foo` ->
@@ -1378,6 +1419,21 @@ void RemoteRoot::apply_invalidation(std::span<const std::byte> payload) {
   {
     std::unique_lock lock(tree_mu_);
     for (const proto::InvalidationOp& op : batch->ops) {
+      // Journalled for git's fsmonitor (#127) whatever becomes of the op below,
+      // echoes and stale ops included: reporting a path that did not change
+      // costs git one lstat, missing one costs a wrong `git status`.
+      if (op.kind == InvalidationKind::Rescan) {
+        journal_.reset();  // events were lost: no token can be answered now
+      } else {
+        const auto id = tree_.lookup(op.path, mode());
+        const bool was_dir = id && tree_.node(*id).is_dir();
+        if (op.kind == InvalidationKind::Remove || op.attr.kind != NodeKind::Directory)
+          journal_.record(op.path, was_dir);
+        else if (!was_dir || is_move(op.change))
+          journal_.record(op.path, /*subtree=*/true);  // a directory arriving whole
+        // Otherwise a directory's own attributes changed, because something in
+        // it did; that something is reported as itself.
+      }
       // The first batch after this client's own mutation of a path is that
       // mutation coming back from the agent's watcher. It still updates the
       // mirror (the disk's attributes beat the optimistic ones), but it is not

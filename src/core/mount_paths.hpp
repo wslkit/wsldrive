@@ -29,6 +29,10 @@ struct MountRecord {
   std::string far_root;    // A: the served WSL path;      B: the served Windows path
   std::string distro;      // the WSL distro on the Linux side; empty = unknown/default
   std::uint64_t pid = 0;   // the mounting wsldrive process
+  // Where the mount answers git's fsmonitor hook (#127), and the key it wants.
+  // Empty when it does not. The record is readable by its user only.
+  std::string control;
+  std::string control_key;
 };
 
 enum class PathStyle : std::uint8_t { Windows, Linux };
@@ -66,6 +70,24 @@ struct TranslatedPath {
 /// mount drops).
 [[nodiscard]] Result<TranslatedPath> to_windows_path(std::string_view linux_path,
                                                      std::span<const MountRecord> mounts);
+
+/// Where `local_path` (a path on this side of a mount: a Windows path for a
+/// Direction A drive, a Linux path for a Direction B mount) sits inside the
+/// served tree. `rel` is spelled the way the far side and the mount's change
+/// journal spell it: '/'-separated, U+F0xx escapes undone on a Direction A
+/// drive, empty for the mount root. The longest matching mountpoint wins.
+/// NotFound if no mount covers the path. `mount` points into `mounts`.
+struct MountRelative {
+  const MountRecord* mount = nullptr;
+  std::string rel;
+};
+[[nodiscard]] Result<MountRelative> mount_relative(std::string_view local_path,
+                                                  std::span<const MountRecord> mounts);
+
+/// A path relative to the served root, as the far side spells it, the way
+/// programs on this side of `mount` see it: escaped for Windows on a
+/// Direction A drive, unchanged otherwise. A trailing '/' is kept.
+[[nodiscard]] std::string local_spelling(const MountRecord& mount, std::string_view rel);
 
 /// The mount record's on-disk form: a few "key=value" lines. InvalidArgument if
 /// a field holds a line break (it could not be read back).

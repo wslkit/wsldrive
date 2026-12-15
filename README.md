@@ -327,6 +327,45 @@ it runs on: Direction A mounts on Windows, Direction B mounts in WSL. Only a mou
 own agent (`--distro` / `--win-root`) knows the far side's root. A bare `--connect` or `--listen`
 mount is not recorded.
 
+### Faster `git status`: `wsldrive fsmonitor`
+
+`git status` normally checks every tracked file for changes. A mount already knows every change:
+its own, and every one the agent reports from the far side. Installed in a repository on a mount,
+`wsldrive fsmonitor` is git's [fsmonitor hook](https://git-scm.com/docs/githooks#_fsmonitor_watchman):
+git asks the mount what changed since its last call and checks only those paths.
+
+```bash
+cd ~/win/repo                 # a repository on a Direction B mount
+wsldrive fsmonitor --install  # --uninstall undoes it
+```
+
+Measured on a 10,000-file repository, with `git status` run two seconds apart (the way people run it,
+so the kernel's one-second attribute cache has expired):
+
+| | no hook | hook |
+|---|--:|--:|
+| Direction B (Linux git on a Windows folder) | 127 ms | **16 ms** |
+| Direction A (git for Windows on a WSL drive) | 77 ms | 111 ms |
+
+On a Direction A drive the hook does not pay off at this size. git for Windows already lists each
+directory in one call, so the hook's own start-up, about 35 ms, costs more than the checks it saves.
+`--install` says so there.
+
+The output is identical with and without the hook. The hook never makes `git status` wrong:
+- Changes the mount does not know (a token from before a reconnect, a watcher overflow, a gap
+  longer than its 65,536-entry ring) make it answer "everything".
+- So does a mount that is not running.
+
+git then checks every file, as it does without the hook.
+
+The settings go into `.git/wsldrive-fsmonitor.config`. That file is included only for git that
+reaches the repository through the mount, so git on the far side never runs a program of the other
+OS. `--install` also turns on git's untracked cache.
+
+This also fixed a mount bug: adding or removing an entry through a mount now updates the directory's
+mtime at once, as POSIX requires. git's untracked cache relies on that, and
+`git update-index --test-untracked-cache` used to fail on a mount and now passes.
+
 ### Enabling the Hyper-V socket transport
 
 WSL2 only routes registered hvsocket services, so once per machine:

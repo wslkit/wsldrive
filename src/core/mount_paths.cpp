@@ -215,8 +215,48 @@ Result<TranslatedPath> to_windows_path(std::string_view linux_path, std::span<co
   return TranslatedPath{join_windows(*out), m.mount};
 }
 
+Result<MountRelative> mount_relative(std::string_view local_path, std::span<const MountRecord> mounts) {
+  const auto style = path_style(local_path);
+  if (!style) return fail(Errc::InvalidPath);
+  const bool win = *style == PathStyle::Windows;
+  auto in = win ? split_windows(local_path) : split_linux(local_path);
+  if (!in) return fail(in.error());
+  // Only mounts whose mountpoint is on this side; the others' roots fail to
+  // split and are skipped.
+  static const std::string kNone;
+  const MountDirection here = win ? MountDirection::WslOnWindows : MountDirection::WindowsOnWsl;
+  const auto local_root = [&](const MountRecord& m) -> const std::string& {
+    return m.direction == here ? m.mountpoint : kNone;
+  };
+  const Match m = win ? best_match(*in, mounts, local_root, split_windows, /*ignore_case=*/true)
+                      : best_match(*in, mounts, local_root, split_linux, /*ignore_case=*/false);
+  if (m.mount == nullptr) return fail(Errc::NotFound);
+  MountRelative out{m.mount, {}};
+  for (std::size_t i = m.depth; i < in->comps.size(); ++i) {
+    std::string name = win ? unescape_from_windows(in->comps[i]) : in->comps[i];
+    if (name.find('/') != std::string::npos || name.find('\0') != std::string::npos) return fail(Errc::InvalidPath);
+    if (!out.rel.empty()) out.rel.push_back('/');
+    out.rel += name;
+  }
+  return out;
+}
+
+std::string local_spelling(const MountRecord& mount, std::string_view rel) {
+  if (mount.direction != MountDirection::WslOnWindows) return std::string(rel);
+  std::string out;
+  out.reserve(rel.size());
+  while (!rel.empty()) {
+    const std::size_t slash = rel.find('/');
+    out += escape_for_windows(rel.substr(0, slash));
+    if (slash == std::string_view::npos) break;
+    out.push_back('/');
+    rel.remove_prefix(slash + 1);
+  }
+  return out;
+}
+
 Result<std::string> format_mount_record(const MountRecord& rec) {
-  for (const std::string* f : {&rec.mountpoint, &rec.far_root, &rec.distro})
+  for (const std::string* f : {&rec.mountpoint, &rec.far_root, &rec.distro, &rec.control, &rec.control_key})
     if (f->find_first_of("\r\n") != std::string::npos) return fail(Errc::InvalidArgument);
   std::string out = "direction=";
   out += rec.direction == MountDirection::WslOnWindows ? "wsl-on-windows" : "windows-on-wsl";
@@ -224,6 +264,8 @@ Result<std::string> format_mount_record(const MountRecord& rec) {
   out += "\nfar_root=" + rec.far_root;
   out += "\ndistro=" + rec.distro;
   out += "\npid=" + std::to_string(rec.pid);
+  if (!rec.control.empty()) out += "\ncontrol=" + rec.control;
+  if (!rec.control_key.empty()) out += "\ncontrol_key=" + rec.control_key;
   out += '\n';
   return out;
 }
@@ -254,6 +296,10 @@ Result<MountRecord> parse_mount_record(std::string_view text) {
     } else if (key == "far_root") {
       rec.far_root = val;
       have_root = !val.empty();
+    } else if (key == "control") {
+      rec.control = val;
+    } else if (key == "control_key") {
+      rec.control_key = val;
     } else if (key == "distro") {
       rec.distro = val;
     } else if (key == "pid") {

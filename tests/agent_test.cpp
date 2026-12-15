@@ -1,4 +1,5 @@
 #include "agent/client.hpp"
+#include "agent/fsmonitor.hpp"
 #include "agent/scanner.hpp"
 #include "core/auth_token.hpp"
 #include "agent/server.hpp"
@@ -2107,5 +2108,187 @@ TEST_F(AgentTest, WithoutReconnectALostLinkClosesTheClient) {
   for (int i = 0; i < 200 && c->connected(); ++i) std::this_thread::sleep_for(10ms);
   EXPECT_FALSE(c->connected());
 }
+}  // namespace
+}  // namespace wsld::agent
+
+namespace wsld::agent {
+namespace {
+
+using namespace std::chrono_literals;
+using Paths = std::vector<std::string>;
+
+// #127: git's fsmonitor hook asks the mount over a loopback port, and only a
+// caller holding the key from the mount's record gets an answer.
+TEST(Fsmonitor, AnswersWhatChangedToTheKeyHolderOnly) {
+  ChangeJournal j("inst");
+  const std::string t0 = j.token();
+  j.record("repo/src/a.c");
+  j.record("other/b.txt");
+  j.record("repo/lib", /*subtree=*/true);
+  auto srv = FsmonitorServer::start(j, "k3y");
+  ASSERT_TRUE(srv.has_value());
+  const net::Endpoint ep = (*srv)->endpoint();
+
+  auto c = query_fsmonitor(ep, "k3y", t0, "repo");
+  ASSERT_TRUE(c.has_value()) << to_string(c.error());
+  EXPECT_FALSE(c->everything);
+  EXPECT_EQ(c->paths, (Paths{"src/a.c", "lib/"}));
+  EXPECT_EQ(c->token, j.token());
+
+  auto first = query_fsmonitor(ep, "k3y", "", "repo");  // git's first call has no token
+  ASSERT_TRUE(first.has_value());
+  EXPECT_TRUE(first->everything);
+
+  EXPECT_FALSE(query_fsmonitor(ep, "k3x", t0, "repo", 2s).has_value());
+  EXPECT_FALSE(query_fsmonitor(ep, "", t0, "repo", 2s).has_value());
+  EXPECT_FALSE(FsmonitorServer::start(j, "").has_value());  // an empty key would let anyone in
+}
+
+bool contains_all(const Paths& got, const Paths& want) {
+  return std::all_of(want.begin(), want.end(),
+                     [&](const std::string& w) { return std::find(got.begin(), got.end(), w) != got.end(); });
+}
+
+// The mount's own changes are journalled before the call returns, so a git
+// status started after it sees them; a directory moved as a whole is a subtree.
+TEST_F(AgentTest, LocalChangesAreJournalledForFsmonitor) {
+  LoopbackServer srv(root_, /*watch=*/false);
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  const std::string t0 = c->changes().token();
+  ASSERT_TRUE(c->mkdir("d", 0755).has_value());
+  ASSERT_TRUE(c->create_file("d/f", 0644).has_value());
+  const std::string data = "hello";
+  ASSERT_TRUE(c->write("d/f", 0, std::as_bytes(std::span(data))).has_value());
+  const std::string t1 = c->changes().token();
+  ASSERT_TRUE(c->rename("d", "e").has_value());
+
+  const auto all = c->changes().since(t0, "");
+  EXPECT_FALSE(all.everything);
+  EXPECT_TRUE(contains_all(all.paths, {"d", "d/f", "d/", "e/"})) << ::testing::PrintToString(all.paths);
+  const auto after = c->changes().since(t1, "");
+  EXPECT_EQ(after.paths, (Paths{"d/", "e/"}));
+  // A repository inside the moved directory has to be rescanned whole.
+  EXPECT_TRUE(c->changes().since(t1, "e").everything);
+}
+
+// Far-side changes arrive as invalidations: a new directory is a subtree, a
+// directory whose own attributes changed (because a child did) is not
+// reported - the child is - and a Rescan means nothing is known any more.
+TEST(FsmonitorJournal, FarSideChangesAreJournalledAndARescanResetsIt) {
+  auto ep = net::Endpoint::parse("tcp://127.0.0.1:0");
+  ASSERT_TRUE(ep.has_value());
+  auto listener = net::Listener::bind(*ep);
+  ASSERT_TRUE(listener.has_value());
+  const net::Endpoint where = listener->local();
+
+  const auto op = [](InvalidationKind k, std::string path, NodeKind kind) {
+    return proto::InvalidationOp{k, std::move(path), Attributes{.size = 0, .mtime_ns = 1, .mode = 0755, .kind = kind},
+                                 ChangeKind::Unknown, 0};
+  };
+  std::atomic<bool> agent_ok{false};
+  std::thread agent([&] {
+    auto s = listener->accept(5s);
+    if (!s) return;
+    net::FrameChannel ch(std::move(*s));
+    auto hello = ch.receive(5s);
+    if (!hello || hello->header.type != proto::MsgType::Hello) return;
+    if (!ch.send_with(proto::MsgType::HelloAck, hello->header.request_id, [](proto::Writer& w) {
+          proto::write_hello(w, proto::Hello{.protocol_version = proto::kVersion,
+                                             .capabilities = 0,
+                                             .agent = "scripted",
+                                             .nonce = {},
+                                             .proof = {}});
+        }))
+      return;
+    const auto send_batch = [&](std::uint64_t gen, std::vector<proto::InvalidationOp> ops) {
+      proto::InvalidationBatch b;
+      b.generation = gen;
+      b.ops = std::move(ops);
+      return ch.send_with(proto::MsgType::Invalidation, 0, [&](proto::Writer& w) { proto::write_invalidation(w, b); })
+          .has_value();
+    };
+    // Each step waits for the client's ping and answers it after the batches,
+    // so when ping() returns the client has applied them.
+    const auto step = [&](auto&& send) {
+      auto ping = ch.receive(5s);
+      if (!ping || ping->header.type != proto::MsgType::Ping) return false;
+      if (!send()) return false;
+      return ch.send(proto::MsgType::Pong, ping->header.request_id, {}).has_value();
+    };
+    if (!step([&] {
+          return send_batch(1, {op(InvalidationKind::Upsert, "src", NodeKind::Directory),
+                                op(InvalidationKind::Upsert, "src/a.c", NodeKind::File)}) &&
+                 send_batch(2, {op(InvalidationKind::Upsert, "src/b.c", NodeKind::File),
+                                op(InvalidationKind::Upsert, "src", NodeKind::Directory),
+                                op(InvalidationKind::Remove, "gone.txt", NodeKind::File)});
+        }))
+      return;
+    if (!step([&] { return send_batch(3, {op(InvalidationKind::Rescan, "", NodeKind::Directory)}); })) return;
+    agent_ok = true;
+    while (ch.receive(5s)) {
+    }  // the rescan asks for a snapshot; leave it unanswered until the client goes
+  });
+
+  auto sock = net::connect(where);
+  ASSERT_TRUE(sock.has_value());
+  RemoteRoot c(std::make_unique<net::FrameChannel>(std::move(*sock)));
+  ASSERT_TRUE(c.connect().has_value());
+  const std::string t0 = c.changes().token();
+  ASSERT_TRUE(c.ping(5s).has_value());
+  EXPECT_EQ(c.changes().since(t0, "").paths, (Paths{"src/", "src/a.c", "src/b.c", "gone.txt"}));
+  EXPECT_TRUE(c.changes().since(t0, "src").everything);  // a repository in a directory that just arrived
+  const std::string t1 = c.changes().token();
+  ASSERT_TRUE(c.ping(5s).has_value());
+  EXPECT_TRUE(c.changes().since(t1, "").everything);
+  c.close();
+  agent.join();
+  EXPECT_TRUE(agent_ok.load());
+}
+
+}  // namespace
+}  // namespace wsld::agent
+
+namespace wsld::agent {
+namespace {
+
+// Adding or removing an entry changes the directory's mtime, as on any POSIX
+// file system, and it must show in the mirror at once: git's untracked cache
+// trusts an unchanged directory stat, and turns itself off on a mount where
+// it stays the same (`git update-index --test-untracked-cache`).
+TEST_F(AgentTest, EntryChangesTouchTheParentDirectory) {
+  LoopbackServer srv(root_, /*watch=*/false);
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  const auto mtime = [&](std::string_view p) {
+    return c->with_tree([&](const MetadataTree& t) {
+      const auto id = t.lookup(p);
+      return id ? t.node(*id).attr.mtime_ns : std::int64_t{-1};
+    });
+  };
+  std::int64_t last = mtime("src");
+  const auto changed = [&](const char* what) {
+    const std::int64_t now = mtime("src");
+    EXPECT_NE(now, last) << what;
+    last = now;
+  };
+  ASSERT_TRUE(c->mkdir("src/sub", 0755).has_value());
+  changed("mkdir");
+  EXPECT_GT(mtime("src/sub"), 0);  // a new directory has a real time, not 0
+  ASSERT_TRUE(c->create_file("src/new.txt", 0644).has_value());
+  changed("create");
+  ASSERT_TRUE(c->rename("src/new.txt", "src/sub/moved.txt").has_value());
+  changed("rename out of it");
+  const std::int64_t sub_before = mtime("src/sub");
+  ASSERT_TRUE(c->unlink("src/sub/moved.txt").has_value());
+  EXPECT_NE(mtime("src/sub"), sub_before) << "unlink";
+  ASSERT_TRUE(c->rmdir("src/sub").has_value());
+  changed("rmdir");
+}
+
 }  // namespace
 }  // namespace wsld::agent

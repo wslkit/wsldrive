@@ -90,6 +90,21 @@ MountRegistration::MountRegistration(const MountRecord& rec) {
   const std::string stem = std::to_string(rec.pid);
   const std::filesystem::path tmp = dir / (stem + ".tmp");
   const std::filesystem::path file = dir / (stem + ".mount");
+#ifndef _WIN32
+  // The record carries the fsmonitor control key: this user's only. The
+  // fallback under ~/.local/state is not private the way XDG_RUNTIME_DIR is,
+  // so the directory and the file are narrowed before the key is written.
+  // (%LOCALAPPDATA% is private to its user already.)
+  using std::filesystem::perms;
+  std::filesystem::permissions(dir, perms::owner_all, ec);
+  if (ec) return;
+  { std::ofstream create(tmp, std::ios::binary | std::ios::trunc); }
+  std::filesystem::permissions(tmp, perms::owner_read | perms::owner_write, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return;
+  }
+#endif
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     out << *text;
