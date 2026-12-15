@@ -1,5 +1,6 @@
 add_library(wsldrive_agent STATIC
   client.cpp
+  fsmonitor.cpp
   scanner.cpp
   server.cpp)
 add_library(wsldrive::agent ALIAS wsldrive_agent)

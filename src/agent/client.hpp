@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/change_journal.hpp"
 #include "core/error.hpp"
 #include "core/metadata_tree.hpp"
 #include "net/frame_channel.hpp"
@@ -214,6 +215,10 @@ class RemoteRoot {
     return f(tree_);
   }
 
+  /// Every path this mount changed or was told had changed, for git's
+  /// fsmonitor protocol (#127). Reset whenever the mirror is rebuilt.
+  [[nodiscard]] const ChangeJournal& changes() const noexcept { return journal_; }
+
   void set_invalidation_hook(InvalidationHook hook);
   void set_invalidated_paths_hook(InvalidatedPathsHook hook);
   [[nodiscard]] Stats stats() const;
@@ -320,6 +325,11 @@ class RemoteRoot {
   // already have cached under, so that entry fails validation instead of
   // serving pre-write bytes; the watcher's event replaces it with the real one.
   [[nodiscard]] static std::int64_t bump_mtime(std::int64_t previous) noexcept;
+  // A directory whose entries changed gets a new mtime, as on any POSIX file
+  // system: git's untracked cache skips a directory whose stat did not
+  // change, and switches itself off where adding an entry leaves the parent
+  // alone. The watcher's event replaces it with the real time. Under tree_mu_ (write).
+  void touch_parent(std::string_view path);
 
   // Background read-ahead: on a read miss, the file's directory is queued and a
   // worker bulk-fetches its not-yet-cached siblings so later reads hit the cache.
@@ -406,6 +416,7 @@ class RemoteRoot {
    private:
     RemoteRoot& root_;
     std::string a_, b_;
+    bool a_dir_ = false, b_dir_ = false;  // journalled as a whole subtree
   };
   void note_mutation(std::string_view path, std::uint64_t generation);  // call under tree_mu_ (write)
   // Reads the trailing ack of a mutation reply and records it for `paths`.
@@ -468,6 +479,8 @@ class RemoteRoot {
   std::atomic<std::size_t> pf_pending_{0};   // dirs queued but not yet fully processed
   static constexpr std::size_t kPrefetchBatchBytes = 4u << 20;
   static constexpr std::size_t kPrefetchBatchCount = 512;
+
+  ChangeJournal journal_;  // see changes()
 };
 
 }  // namespace wsld::agent

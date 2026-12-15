@@ -81,6 +81,13 @@ enum class MsgType : std::uint16_t {
   // acknowledged with Ok either way: a MutationAck followed by a u8, 1 when
   // the bits were stored and will read back. Payload is a ChmodRequest.
   ChmodRequest = 26,
+  // Local only, never between agent and client: git's fsmonitor hook asking a
+  // running mount what changed (#127). The query carries the mount's control
+  // key, the token from git and the repository's place on the mount (strings);
+  // the reply the new token, a u8 "everything changed", and a varint count of
+  // path strings.
+  FsmonitorQuery = 27,
+  FsmonitorReply = 28,
 };
 
 struct FrameHeader {
