@@ -55,6 +55,9 @@
   re-snapshots; they are spaced by a doubling back-off and the replay buffer is
   bounded. The Windows watcher's own buffer grows from 64 KiB to 1 MiB, which
   is what decides how often an overflow happens at all.
+- A listening socket inside WSL retries `bind()` and `listen()` when a signal
+  interrupts them, instead of failing the mount. WSL fixed the same pattern in
+  its own vsock code under mirrored networking (microsoft/WSL#42035).
 
 ## v0.9.0
  — first public release

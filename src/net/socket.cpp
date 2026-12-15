@@ -63,6 +63,26 @@ using buf_ptr = void*;
 using cbuf_ptr = const void*;
 
 void close_native(native_socket s) noexcept { ::close(s); }
+
+// bind() then listen(), retrying either on EINTR. A signal landing during the call (WSL's mirrored
+// networking showed this for vsock, microsoft/WSL#42035) is not a failure; give up only on a real
+// error. An interrupted bind may already have bound, so EINVAL on the retry means bound.
+bool bind_and_listen(native_socket s, const sockaddr* addr, socklen_type len, int backlog) noexcept {
+  bool interrupted = false;
+  for (;;) {
+    if (::bind(s, addr, len) == 0) break;
+    if (errno == EINTR) {
+      interrupted = true;
+      continue;
+    }
+    if (interrupted && errno == EINVAL) break;
+    return false;
+  }
+  for (;;) {
+    if (::listen(s, backlog) == 0) return true;
+    if (errno != EINTR) return false;
+  }
+}
 #endif
 
 // select() on one socket for readability. Returns 1 readable, 0 timeout, <0 error.
@@ -401,7 +421,11 @@ Result<Listener> Listener::bind(const Endpoint& ep, int backlog) {
         const int one = 1;
         (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #endif
+#ifdef _WIN32
         if (::bind(s, ai->ai_addr, static_cast<socklen_type>(ai->ai_addrlen)) == 0 && ::listen(s, backlog) == 0) {
+#else
+        if (bind_and_listen(s, ai->ai_addr, static_cast<socklen_type>(ai->ai_addrlen), backlog)) {
+#endif
           l.s_ = static_cast<native_socket>(s);
           sockaddr_storage bound{};
           socklen_type len = sizeof bound;
@@ -429,7 +453,7 @@ Result<Listener> Listener::bind(const Endpoint& ep, int backlog) {
       addr.svm_family = AF_VSOCK;
       addr.svm_cid = ep.cid == 0 ? VMADDR_CID_ANY : ep.cid;
       addr.svm_port = ep.port;
-      if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0 || ::listen(s, backlog) != 0) {
+      if (!bind_and_listen(s, reinterpret_cast<const sockaddr*>(&addr), sizeof addr, backlog)) {
         close_native(s);
         return fail(Errc::IoError);
       }
