@@ -113,6 +113,12 @@ class RemoteRoot {
   /// True while the link is down and being re-established.
   [[nodiscard]] bool reconnecting() const noexcept { return link_down_.load(); }
 
+  /// True while the link is down and the dialer last reported the peer as
+  /// deliberately unavailable (Errc::Unavailable, e.g. WSL stopped and the mount
+  /// may not start it). Requests that need the peer then fail at once with
+  /// Unavailable instead of waiting; the mirror and the read cache keep serving.
+  [[nodiscard]] bool peer_unavailable() const noexcept { return peer_unavailable_.load(); }
+
   /// Starts the reader thread and performs the Hello handshake.
   [[nodiscard]] Result<proto::Hello> connect(std::chrono::milliseconds timeout = std::chrono::seconds(10));
 
@@ -283,10 +289,14 @@ class RemoteRoot {
   [[nodiscard]] Result<proto::Hello> handshake(std::chrono::milliseconds timeout);
   // Blocks until the link is up (or closed / `wait` elapses). True when up.
   bool wait_link_up(std::chrono::milliseconds wait);
+  [[nodiscard]] Errc link_lost_error() const noexcept {
+    return peer_unavailable_.load() ? Errc::Unavailable : Errc::ConnectionClosed;
+  }
   void reconnect_loop();
   Dialer dialer_;
   std::chrono::milliseconds reconnect_wait_{std::chrono::seconds(30)};
   std::atomic<bool> link_down_{false};
+  std::atomic<bool> peer_unavailable_{false};  // see peer_unavailable()
   std::mutex link_mu_;
   std::condition_variable link_cv_;
   std::uint64_t channel_epoch_ = 0;  // bumped per installed channel; guarded by link_mu_

@@ -351,7 +351,7 @@ void usage() {
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
       "  wsldrive mount <mountpoint> --connect <endpoint> [--writeback] [--no-prefetch] [--no-inotify|--no-notify]\n"
-      "                       [--no-reconnect] [--reconnect-timeout S]   (default: reconnect, 30 s wait)\n"
+      "                       [--no-reconnect] [--reconnect-timeout S] [--wake-wsl]\n"
       "                                                       (attach to an agent)\n"
 #endif
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
@@ -647,6 +647,7 @@ int main(int argc, char** argv) {
     bool notify_changes = true;
     bool ntfs_metadata = false;
     bool reconnect = true;
+    [[maybe_unused]] bool wake_wsl = false;  // #129: by default a lost link never starts a stopped WSL (Windows only)
     std::chrono::milliseconds reconnect_wait = std::chrono::seconds(30);
     std::string vm_guid;
     for (int i = 3; i < argc; ++i) {
@@ -666,6 +667,8 @@ int main(int argc, char** argv) {
         win_agent = val();
       else if (a == "--writeback")
         writeback = true;
+      else if (a == "--wake-wsl")
+        wake_wsl = true;
       else if (a == "--no-reconnect")
         reconnect = false;
       else if (a == "--reconnect-timeout")
@@ -885,6 +888,11 @@ int main(int argc, char** argv) {
             if (g_mount_stop.load()) return wsld::fail(wsld::Errc::ConnectionClosed);
 #ifdef WSLDRIVE_HAVE_WINFSP
             if (agent_spec) {
+              // Relaunching goes through wsl.exe, which boots a stopped VM. Unless
+              // told to, wait for something else to start WSL (#129); until then
+              // the mount serves what it has and fails the rest at once.
+              if (!wake_wsl && wsld::platform::distro_running(agent_spec->distro) != true)
+                return wsld::fail(wsld::Errc::Unavailable);
               agent.stop();
               if (!agent.start(*agent_spec)) return wsld::fail(wsld::Errc::IoError);
               if (hvsocket) std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // see above
@@ -978,16 +986,21 @@ int main(int argc, char** argv) {
 #endif
     std::fflush(stdout);
     std::uint64_t rescans_seen = 0, rescan_failures_seen = 0;
-    bool was_reconnecting = false;
+    int link_state = 0;
     while (fm.mounted() && root.connected() && !g_mount_stop.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       // A rescan means the agent's watcher lost events and the mirror was
       // rebuilt from a fresh snapshot; worth a line in the log, since heavy
       // churn on the served tree is exactly when someone would look here.
-      if (const bool now_down = root.reconnecting(); now_down != was_reconnecting) {
-        was_reconnecting = now_down;
-        std::fprintf(stderr, now_down ? "wsldrive: connection to the agent lost; reconnecting...\n"
-                                      : "wsldrive: reconnected; mirror refreshed\n");
+      // 0 = up, 1 = reconnecting, 2 = waiting for WSL to be started by something else (#129)
+      if (const int link = root.peer_unavailable() ? 2 : root.reconnecting() ? 1 : 0; link != link_state) {
+        static constexpr const char* kLinkMsg[] = {
+            "wsldrive: reconnected; mirror refreshed\n",
+            "wsldrive: connection to the agent lost; reconnecting...\n",
+            "wsldrive: WSL is not running; serving cached data, other requests fail until it starts "
+            "(--wake-wsl starts it)\n"};
+        link_state = link;
+        std::fputs(kLinkMsg[link], stderr);
       }
       const auto st = root.stats();
       if (st.rescans != rescans_seen || st.rescan_failures != rescan_failures_seen) {

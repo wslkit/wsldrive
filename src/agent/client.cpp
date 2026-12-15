@@ -158,7 +158,7 @@ Result<void> RemoteRoot::fetch_snapshot(std::chrono::milliseconds timeout) {
   bool incomplete = false;
   // Wait for the link before taking snapshot_mu_: the reconnect thread needs
   // that mutex for the snapshot that brings the link back up.
-  if (!t_reconnecting && dialer_ && !wait_link_up(reconnect_wait_)) return fail(Errc::ConnectionClosed);
+  if (!t_reconnecting && dialer_ && !wait_link_up(reconnect_wait_)) return fail(link_lost_error());
   std::lock_guard serialise(snapshot_mu_);  // see snapshot_mu_
   {
     // From here until the tree is replaced, apply_invalidation() also records
@@ -656,6 +656,12 @@ void RemoteRoot::reconnect_loop() {
       if (auto d = dialer_(); d && *d) {
         fresh = std::move(*d);
         break;
+      } else if (const bool asleep = !d && d.error() == Errc::Unavailable; asleep != peer_unavailable_.load()) {
+        {
+          std::lock_guard lock(link_mu_);
+          peer_unavailable_.store(asleep);
+        }
+        link_cv_.notify_all();  // waiting requests fail now rather than at the deadline
       }
       if (!pause(backoff)) return;
       backoff = std::min(backoff * 2, kMaxBackoff);
@@ -696,6 +702,7 @@ void RemoteRoot::reconnect_loop() {
     {
       std::lock_guard lock(link_mu_);
       link_down_.store(false);
+      peer_unavailable_.store(false);
     }
     link_cv_.notify_all();
     // Same signal as a watcher overflow: the mirror was replaced and nothing can
@@ -1024,8 +1031,9 @@ Result<void> RemoteRoot::rename(std::string_view from, std::string_view to, std:
 
 bool RemoteRoot::wait_link_up(std::chrono::milliseconds wait) {
   if (!link_down_.load()) return !closed_.load();
+  if (peer_unavailable_.load()) return false;  // asleep on purpose: fail now, do not wait
   std::unique_lock lock(link_mu_);
-  link_cv_.wait_for(lock, wait, [&] { return !link_down_.load() || closed_.load(); });
+  link_cv_.wait_for(lock, wait, [&] { return !link_down_.load() || closed_.load() || peer_unavailable_.load(); });
   return !link_down_.load() && !closed_.load();
 }
 
@@ -1036,7 +1044,7 @@ Result<std::shared_ptr<RemoteRoot::Pending>> RemoteRoot::request(proto::MsgType 
   const int attempts = dialer_ && !t_reconnecting && is_idempotent(type) ? 3 : 1;
   for (int attempt = 1;; ++attempt) {
     if (closed_) return fail(Errc::ConnectionClosed);
-    if (link_down_.load() && !t_reconnecting && !wait_link_up(reconnect_wait_)) return fail(Errc::ConnectionClosed);
+    if (link_down_.load() && !t_reconnecting && !wait_link_up(reconnect_wait_)) return fail(link_lost_error());
     const std::uint64_t id = next_request_.fetch_add(1);
     auto pending = std::make_shared<Pending>();
     pending->streaming = streaming;

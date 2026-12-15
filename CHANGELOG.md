@@ -37,6 +37,12 @@
   rewritten while the agent was down **777 ms** later, with no remount. Requests wait up to 30 s
   (`--reconnect-timeout`) and then fail with `EIO`; `--no-reconnect` restores the old behaviour
   (#128).
+- **A mounted drive never starts WSL by itself.** If WSL stops under a `--distro` mount, the mount
+  does not relaunch the agent, because `wsl.exe` would boot the VM again
+  ([microsoft/WSL#42511](https://github.com/microsoft/WSL/issues/42511)). It keeps serving
+  directory listings and cached files and fails other requests at once. When the distro is
+  started by anything else, the drive comes back read-write by itself. `--wake-wsl` opts back in
+  to relaunching (#129).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
 - **`wsldrive path` and `wsldrive shell`.** `wsldrive path [-w|-u] <path>` translates a path on a
   running mount to the same file on the other side and back, in both directions (`W:\src\x` ↔
