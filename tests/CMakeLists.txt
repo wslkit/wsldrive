@@ -7,6 +7,7 @@ add_executable(core_tests
   ignore_test.cpp
   lx_metadata_test.cpp
   metadata_tree_test.cpp
+  mount_paths_test.cpp
   path_test.cpp
   protocol_test.cpp
   string_pool_test.cpp

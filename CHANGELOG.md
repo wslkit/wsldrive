@@ -38,6 +38,16 @@
   (`--reconnect-timeout`) and then fail with `EIO`; `--no-reconnect` restores the old behaviour
   (#128).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
+- **`wsldrive path` and `wsldrive shell`.** `wsldrive path [-w|-u] <path>` translates a path on a
+  running mount to the same file on the other side and back, in both directions (`W:\src\x` ↔
+  `/home/me/src/x`, `~/win/x` ↔ `C:\Users\me\x`). It decodes and re-escapes the names stored as
+  U+F0xx on the Windows side, matches the Windows side without case, and resolves `..`. `wsldrive
+  shell` on Windows starts `wsl.exe` in the mount's distro, in the directory matching the current one,
+  which plain `wsl.exe` cannot do from a wsldrive drive
+  ([microsoft/WSL#10387](https://github.com/microsoft/WSL/issues/10387)). Both read a small record
+  that each mount now writes while it runs (`%LOCALAPPDATA%\wsldrive\mounts\` on Windows,
+  `$XDG_RUNTIME_DIR/wsldrive/mounts` in WSL). A clean unmount removes the record, and one left by a
+  dead process is ignored.
 
 ### Changed
 

@@ -5,6 +5,7 @@ add_library(wsldrive_core STATIC
   ignore.cpp
   lx_metadata.cpp
   metadata_tree.cpp
+  mount_paths.cpp
   path.cpp
   protocol.cpp
   string_pool.cpp
