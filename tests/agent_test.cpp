@@ -1742,5 +1742,92 @@ TEST_F(AgentTest, ChmodIsAcknowledgedButNotStoredWithoutMetadata) {
   EXPECT_EQ(fresh->with_tree([](const MetadataTree& t) { return t.node(*t.lookup("README.md")).attr.mode; }), 0644u);
 }
 #endif
+
+// #128: a dropped connection is a pause, not the end of the mount.
+TEST_F(AgentTest, ReconnectsAndRefreshesAfterTheAgentGoesAway) {
+  auto srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  std::mutex ep_mu;
+  net::Endpoint ep = srv->endpoint();
+  std::atomic<int> dials{0};
+  auto c = connect_client(ep);
+  ASSERT_NE(c, nullptr);
+  c->enable_reconnect(
+      [&]() -> Result<std::unique_ptr<net::FrameChannel>> {
+        ++dials;
+        std::lock_guard lock(ep_mu);
+        auto s = net::connect(ep);
+        if (!s) return fail(s.error());
+        return std::make_unique<net::FrameChannel>(std::move(*s));
+      },
+      10s);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  auto before = c->read("README.md", 0, 4096);
+  ASSERT_TRUE(before.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(before->data()), before->size()), "# readme\n");
+
+  srv.reset();  // the agent goes away
+  for (int i = 0; i < 200 && !c->reconnecting(); ++i) std::this_thread::sleep_for(10ms);
+  ASSERT_TRUE(c->reconnecting());
+  EXPECT_TRUE(c->connected()) << "the client must stay alive while the link is down";
+
+  // Changed while nobody was watching: the client has to notice on its own.
+  write_file(root_ / "README.md", "# rewritten while disconnected\n");
+  write_file(root_ / "new.txt", "new\n");
+  srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  {
+    std::lock_guard lock(ep_mu);
+    ep = srv->endpoint();
+  }
+
+  // A cached file keeps being served while the link is down (that is the
+  // point: a pause, not a failure). Once the link is back, the fresh snapshot
+  // invalidates it.
+  for (int i = 0; i < 1000 && c->reconnecting(); ++i) std::this_thread::sleep_for(10ms);
+  ASSERT_FALSE(c->reconnecting()) << "did not reconnect within 10 s";
+  auto after = c->read("README.md", 0, 4096);
+  ASSERT_TRUE(after.has_value()) << to_string(after.error());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(after->data()), after->size()),
+            "# rewritten while disconnected\n");
+  EXPECT_TRUE(c->with_tree([](const MetadataTree& t) { return t.lookup("new.txt").has_value(); }));
+  EXPECT_FALSE(c->reconnecting());
+  EXPECT_EQ(c->stats().reconnects, 1u);
+  EXPECT_GE(dials.load(), 1);
+  // And mutations work on the new session.
+  EXPECT_TRUE(c->mkdir("made-after-reconnect").has_value());
+  EXPECT_TRUE(fs::is_directory(root_ / "made-after-reconnect"));
+}
+
+TEST_F(AgentTest, RequestsFailAfterTheReconnectWaitWhenNothingAnswers) {
+  auto srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  auto c = connect_client(srv->endpoint());
+  ASSERT_NE(c, nullptr);
+  c->enable_reconnect([]() -> Result<std::unique_ptr<net::FrameChannel>> { return fail(Errc::ConnectionClosed); },
+                      300ms);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  srv.reset();
+  for (int i = 0; i < 200 && !c->reconnecting(); ++i) std::this_thread::sleep_for(10ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r = c->mkdir("never");
+  EXPECT_FALSE(r.has_value());
+  if (!r) {
+    EXPECT_EQ(r.error(), Errc::ConnectionClosed);
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 5s) << "a request must not hang past the reconnect wait";
+  // Cached metadata still answers while the link is down.
+  EXPECT_TRUE(c->with_tree([](const MetadataTree& t) { return t.lookup("README.md").has_value(); }));
+  c->close();  // must not hang with the reconnect thread mid-backoff
+}
+
+TEST_F(AgentTest, WithoutReconnectALostLinkClosesTheClient) {
+  auto srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  auto c = connect_client(srv->endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  srv.reset();
+  for (int i = 0; i < 200 && c->connected(); ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_FALSE(c->connected());
+}
 }  // namespace
 }  // namespace wsld::agent

@@ -50,6 +50,8 @@ class RemoteRoot {
     // re-fetches that failed (the mirror is then stale until the next one).
     std::uint64_t rescans = 0;
     std::uint64_t rescan_failures = 0;
+    // Times the connection was lost and re-established (enable_reconnect).
+    std::uint64_t reconnects = 0;
   };
 
   /// One far-side change this client actually applied to its mirror, described
@@ -93,6 +95,23 @@ class RemoteRoot {
   /// read that resolved one way but keyed its cache the other missed the cache
   /// on every differently-spelled open (and, against a Linux agent, failed).
   void set_lookup_mode(LookupMode mode) noexcept { lookup_mode_.store(mode, std::memory_order_relaxed); }
+
+  /// Re-opens a connection to the agent: dial (relaunching the agent first if
+  /// this client launched it) and return a fresh channel, or an error.
+  using Dialer = std::function<Result<std::unique_ptr<net::FrameChannel>>()>;
+
+  /// Survive a dropped connection instead of dying with it. When the link
+  /// goes, the client keeps its mirror and cache, re-dials with backoff (100 ms
+  /// to 5 s), re-runs the handshake and fetches a fresh snapshot before it
+  /// calls the link up again; the change hooks then see the same "mirror was
+  /// replaced" signal a watcher overflow produces. Meanwhile a request waits up
+  /// to `wait` for the link and then fails with ConnectionClosed; a read-only
+  /// request cut off in flight is retried once the link is back, a mutation is
+  /// not (it may or may not have happened). Call before connect().
+  void enable_reconnect(Dialer dial, std::chrono::milliseconds wait = std::chrono::seconds(30));
+
+  /// True while the link is down and being re-established.
+  [[nodiscard]] bool reconnecting() const noexcept { return link_down_.load(); }
 
   /// Starts the reader thread and performs the Hello handshake.
   [[nodiscard]] Result<proto::Hello> connect(std::chrono::milliseconds timeout = std::chrono::seconds(10));
@@ -252,7 +271,27 @@ class RemoteRoot {
   void rescan_loop();
 
   std::string token_;  // presented in Hello
-  std::unique_ptr<net::FrameChannel> ch_;
+  // Shared, and swapped under ch_mu_, because a reconnect installs a new one
+  // while requests on other threads may still hold the old one.
+  std::shared_ptr<net::FrameChannel> ch_;
+  mutable std::mutex ch_mu_;
+  [[nodiscard]] std::shared_ptr<net::FrameChannel> channel() const {
+    std::lock_guard lock(ch_mu_);
+    return ch_;
+  }
+  // The handshake half of connect(); also what a reconnect re-runs.
+  [[nodiscard]] Result<proto::Hello> handshake(std::chrono::milliseconds timeout);
+  // Blocks until the link is up (or closed / `wait` elapses). True when up.
+  bool wait_link_up(std::chrono::milliseconds wait);
+  void reconnect_loop();
+  Dialer dialer_;
+  std::chrono::milliseconds reconnect_wait_{std::chrono::seconds(30)};
+  std::atomic<bool> link_down_{false};
+  std::mutex link_mu_;
+  std::condition_variable link_cv_;
+  std::uint64_t channel_epoch_ = 0;  // bumped per installed channel; guarded by link_mu_
+  bool rc_requested_ = false;        // the reader lost the link; guarded by link_mu_
+  std::thread reconnector_;
   std::thread reader_;
   std::atomic<bool> closed_{false};  // connection is dead (set by reader on EOF or by close())
   std::once_flag cleanup_;           // ensures shutdown + reader join happen exactly once

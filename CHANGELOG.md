@@ -30,6 +30,13 @@
   carry attributes; only those are opened. Without `--metadata`, `chmod` is still accepted and the
   mode does not change, so git's `core.filemode` probe concludes correctly that modes do not stick.
   A Linux agent applies `chmod` for real (#125).
+- **A mount survives losing its agent.** When the connection drops, the mount stays up: cached
+  metadata and file contents keep being served while the client re-dials with backoff,
+  relaunching an agent it started. Once the link is back, a fresh snapshot brings in whatever
+  changed meanwhile. Measured on Direction A after `pkill wsldrived`: the drive showed a file
+  rewritten while the agent was down **777 ms** later, with no remount. Requests wait up to 30 s
+  (`--reconnect-timeout`) and then fail with `EIO`; `--no-reconnect` restores the old behaviour
+  (#128).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
 
 ### Changed

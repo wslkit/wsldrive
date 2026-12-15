@@ -13,15 +13,45 @@
 
 namespace wsld::agent {
 
+namespace {
+// Set on the reconnect thread: its handshake and snapshot requests are what
+// bring the link back up, so they must not wait for the link to be up.
+thread_local bool t_reconnecting = false;
+
+// Requests that can be sent again after a lost connection without changing
+// anything on the far side.
+constexpr bool is_idempotent(proto::MsgType t) noexcept {
+  switch (t) {
+    case proto::MsgType::SnapshotRequest:
+    case proto::MsgType::ReadRequest:
+    case proto::MsgType::ReadManyRequest:
+    case proto::MsgType::ReadlinkRequest:
+    case proto::MsgType::Ping: return true;
+    default: return false;
+  }
+}
+}  // namespace
+
 RemoteRoot::RemoteRoot(std::unique_ptr<net::FrameChannel> ch) : ch_(std::move(ch)) {}
 
 RemoteRoot::~RemoteRoot() { close(); }
+
+void RemoteRoot::enable_reconnect(Dialer dial, std::chrono::milliseconds wait) {
+  dialer_ = std::move(dial);
+  reconnect_wait_ = wait;
+}
 
 void RemoteRoot::close() {
   // `closed_` may already be set by the reader thread when the peer disconnects,
   // so cleanup is guarded by its own once_flag rather than by `closed_` — the
   // destructor must always join the reader, never skip it.
   closed_.store(true);
+  {
+    // Wakes the reader and the reconnect thread if they wait for a new link,
+    // and every request waiting for the link to come back.
+    std::lock_guard lock(link_mu_);
+  }
+  link_cv_.notify_all();
   std::call_once(cleanup_, [this] {
     {
       std::lock_guard lock(pf_mu_);
@@ -33,8 +63,16 @@ void RemoteRoot::close() {
       rs_stop_ = true;
     }
     rs_cv_.notify_all();
-    ch_->shutdown();
-    ch_->close();
+    const auto ch = channel();
+    ch->shutdown();
+    ch->close();
+    if (reconnector_.joinable()) reconnector_.join();
+    // The reconnect thread may have installed a newer channel before it saw
+    // the close; the reader could be blocked on that one.
+    if (const auto latest = channel(); latest != ch) {
+      latest->shutdown();
+      latest->close();
+    }
     if (reader_.joinable()) reader_.join();
     fail_all_pending();  // releases any in-flight prefetch read_many or rescan snapshot request
     if (prefetch_.joinable()) prefetch_.join();
@@ -61,6 +99,11 @@ Result<proto::Hello> RemoteRoot::connect(std::chrono::milliseconds timeout) {
   if (!reader_.joinable()) reader_ = std::thread([this] { reader_loop(); });
   if (!prefetch_.joinable()) prefetch_ = std::thread([this] { prefetch_loop(); });
   if (!rescan_.joinable()) rescan_ = std::thread([this] { rescan_loop(); });
+  if (dialer_ && !reconnector_.joinable()) reconnector_ = std::thread([this] { reconnect_loop(); });
+  return handshake(timeout);
+}
+
+Result<proto::Hello> RemoteRoot::handshake(std::chrono::milliseconds timeout) {
   // Mutual handshake. The old exchange sent the shared secret to whoever
   // accepted on the endpoint, so anything that bound the port first collected
   // the secret and could then serve a tree of its own choosing into a drive the
@@ -113,6 +156,9 @@ Result<proto::Hello> RemoteRoot::connect(std::chrono::milliseconds timeout) {
 Result<void> RemoteRoot::fetch_snapshot(std::chrono::milliseconds timeout) {
   const auto t0 = std::chrono::steady_clock::now();
   bool incomplete = false;
+  // Wait for the link before taking snapshot_mu_: the reconnect thread needs
+  // that mutex for the snapshot that brings the link back up.
+  if (!t_reconnecting && dialer_ && !wait_link_up(reconnect_wait_)) return fail(Errc::ConnectionClosed);
   std::lock_guard serialise(snapshot_mu_);  // see snapshot_mu_
   {
     // From here until the tree is replaced, apply_invalidation() also records
@@ -586,6 +632,81 @@ void RemoteRoot::rescan_loop() {
   }
 }
 
+void RemoteRoot::reconnect_loop() {
+  t_reconnecting = true;
+  constexpr std::chrono::milliseconds kMinBackoff{100};
+  constexpr std::chrono::milliseconds kMaxBackoff{5000};
+  std::chrono::milliseconds backoff = kMinBackoff;
+  // Sleeps for `d` unless the client closes first. False when it closed.
+  const auto pause = [&](std::chrono::milliseconds d) {
+    std::unique_lock lock(link_mu_);
+    return !link_cv_.wait_for(lock, d, [&] { return closed_.load(); });
+  };
+  for (;;) {
+    {
+      std::unique_lock lock(link_mu_);
+      link_cv_.wait(lock, [&] { return closed_.load() || rc_requested_; });
+      if (closed_) return;
+      rc_requested_ = false;
+    }
+    // Dial until something answers. The reader is parked until a channel is
+    // installed, so nothing else will ask again while this keeps trying.
+    std::unique_ptr<net::FrameChannel> fresh;
+    while (!closed_) {
+      if (auto d = dialer_(); d && *d) {
+        fresh = std::move(*d);
+        break;
+      }
+      if (!pause(backoff)) return;
+      backoff = std::min(backoff * 2, kMaxBackoff);
+    }
+    if (closed_) return;
+    {
+      std::lock_guard lock(ch_mu_);
+      ch_ = std::shared_ptr<net::FrameChannel>(std::move(fresh));
+    }
+    {
+      std::lock_guard lock(link_mu_);
+      ++channel_epoch_;  // releases the reader onto the new channel
+    }
+    link_cv_.notify_all();
+
+    // The far side is a new session: prove ourselves again, then replace the
+    // mirror, since anything may have changed while nobody was watching.
+    // fetch_snapshot() keeps cached bytes whose (mtime, size) still match.
+    const bool ok = handshake(std::chrono::seconds(10)).has_value() && fetch_snapshot().has_value();
+    if (!ok) {
+      // Kill this channel; the reader sees it fail and asks again.
+      channel()->shutdown();
+      if (!pause(backoff)) return;
+      backoff = std::min(backoff * 2, kMaxBackoff);
+      continue;
+    }
+    backoff = kMinBackoff;
+    {
+      std::lock_guard lock(pf_mu_);
+      pf_seen_.clear();  // directories may have changed; let read-ahead visit them again
+    }
+    InvalidatedPathsHook paths_hook;
+    {
+      std::lock_guard s(stats_mu_);
+      ++stats_.reconnects;
+      paths_hook = paths_hook_;
+    }
+    {
+      std::lock_guard lock(link_mu_);
+      link_down_.store(false);
+    }
+    link_cv_.notify_all();
+    // Same signal as a watcher overflow: the mirror was replaced and nothing can
+    // name what changed while the link was down.
+    if (paths_hook) {
+      const AppliedChange rescan_change{ChangeKind::Unknown, std::string{}, 0, NodeKind::Directory, true};
+      paths_hook(std::span<const AppliedChange>(&rescan_change, 1));
+    }
+  }
+}
+
 void RemoteRoot::wait_prefetch_idle(std::chrono::milliseconds timeout) {
   std::unique_lock lock(pf_mu_);
   pf_done_cv_.wait_for(lock, timeout, [&] {
@@ -877,110 +998,153 @@ Result<void> RemoteRoot::rename(std::string_view from, std::string_view to, std:
   return {};
 }
 
+bool RemoteRoot::wait_link_up(std::chrono::milliseconds wait) {
+  if (!link_down_.load()) return !closed_.load();
+  std::unique_lock lock(link_mu_);
+  link_cv_.wait_for(lock, wait, [&] { return !link_down_.load() || closed_.load(); });
+  return !link_down_.load() && !closed_.load();
+}
+
 Result<std::shared_ptr<RemoteRoot::Pending>> RemoteRoot::request(proto::MsgType type, std::span<const std::byte> payload,
                                                                 std::chrono::milliseconds timeout, bool streaming) {
-  if (closed_) return fail(Errc::ConnectionClosed);
-  const std::uint64_t id = next_request_.fetch_add(1);
-  auto pending = std::make_shared<Pending>();
-  pending->streaming = streaming;
-  {
-    std::lock_guard lock(pending_mu_);
-    pending_.emplace(id, pending);
+  // A read-only request cut off by a lost link is sent again once the link is
+  // back; three tries covers a link that drops again during the retry.
+  const int attempts = dialer_ && !t_reconnecting && is_idempotent(type) ? 3 : 1;
+  for (int attempt = 1;; ++attempt) {
+    if (closed_) return fail(Errc::ConnectionClosed);
+    if (link_down_.load() && !t_reconnecting && !wait_link_up(reconnect_wait_)) return fail(Errc::ConnectionClosed);
+    const std::uint64_t id = next_request_.fetch_add(1);
+    auto pending = std::make_shared<Pending>();
+    pending->streaming = streaming;
+    {
+      std::lock_guard lock(pending_mu_);
+      pending_.emplace(id, pending);
+    }
+    if (auto r = channel()->send(type, id, payload); !r) {
+      {
+        std::lock_guard lock(pending_mu_);
+        pending_.erase(id);
+      }
+      // A send can fail before the reader has noticed the link is gone.
+      if (attempt < attempts && r.error() != Errc::TooLarge) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      return fail(r.error());
+    }
+    std::unique_lock lock(pending->mu);
+    if (!pending->cv.wait_for(lock, timeout, [&] { return pending->done; })) {
+      std::lock_guard plock(pending_mu_);
+      pending_.erase(id);
+      return fail(Errc::Timeout);
+    }
+    if (pending->type == proto::MsgType::Error) {
+      proto::Reader r(pending->payload);
+      auto e = proto::read_error(r);
+      if (e && e->code != 0 && e->code <= static_cast<std::uint32_t>(kLastErrc))
+        return fail(static_cast<Errc>(e->code));
+      return fail(Errc::ProtocolError);
+    }
+    if (pending->payload.empty() && pending->type == proto::MsgType::Ping) {  // the connection-lost marker
+      if (attempt < attempts) continue;
+      return fail(Errc::ConnectionClosed);
+    }
+    return pending;
   }
-  if (auto r = ch_->send(type, id, payload); !r) {
-    std::lock_guard lock(pending_mu_);
-    pending_.erase(id);
-    return fail(r.error());
-  }
-  std::unique_lock lock(pending->mu);
-  if (!pending->cv.wait_for(lock, timeout, [&] { return pending->done; })) {
-    std::lock_guard plock(pending_mu_);
-    pending_.erase(id);
-    return fail(Errc::Timeout);
-  }
-  if (pending->type == proto::MsgType::Error) {
-    proto::Reader r(pending->payload);
-    auto e = proto::read_error(r);
-    if (e && e->code != 0 && e->code <= static_cast<std::uint32_t>(kLastErrc))
-      return fail(static_cast<Errc>(e->code));
-    return fail(Errc::ProtocolError);
-  }
-  if (pending->payload.empty() && pending->type == proto::MsgType::Ping) return fail(Errc::ConnectionClosed);
-  return pending;
 }
 
 void RemoteRoot::reader_loop() {
   while (!closed_) {
-    auto f = ch_->receive();
-    if (!f) break;
-    if (f->header.type == proto::MsgType::Invalidation) {
-      apply_invalidation(f->payload);
-      continue;
-    }
-    const bool streamed_chunk = f->header.type == proto::MsgType::Snapshot;
-    std::shared_ptr<Pending> pending;
-    {
-      std::lock_guard lock(pending_mu_);
-      const auto it = pending_.find(f->header.request_id);
-      if (it == pending_.end()) continue;  // late reply to a timed-out request
-      pending = it->second;
-      // A streaming snapshot stays registered until it completes (handled below);
-      // every other reply completes on this single frame.
-      if (!(pending->streaming && streamed_chunk)) pending_.erase(it);
-    }
+    const auto ch = channel();
+    while (!closed_) {
+      auto f = ch->receive();
+      if (!f) break;
+      if (f->header.type == proto::MsgType::Invalidation) {
+        apply_invalidation(f->payload);
+        continue;
+      }
+      const bool streamed_chunk = f->header.type == proto::MsgType::Snapshot;
+      std::shared_ptr<Pending> pending;
+      {
+        std::lock_guard lock(pending_mu_);
+        const auto it = pending_.find(f->header.request_id);
+        if (it == pending_.end()) continue;  // late reply to a timed-out request
+        pending = it->second;
+        // A streaming snapshot stays registered until it completes (handled below);
+        // every other reply completes on this single frame.
+        if (!(pending->streaming && streamed_chunk)) pending_.erase(it);
+      }
 
-    if (pending->streaming && streamed_chunk) {
-      bool complete = false;
+      if (pending->streaming && streamed_chunk) {
+        bool complete = false;
+        {
+          std::lock_guard lock(pending->mu);
+          pending->snap_bytes += f->payload.size();
+          proto::Reader r(f->payload);
+          // A server that never clears the more-frames flag would otherwise grow
+          // these two vectors without limit.
+          if (pending->snap_bytes > kMaxSnapshotBytes) {
+            pending->stream_ok = false;
+          } else if (auto hdr = proto::read_snapshot_header(r)) {
+            pending->snap_generation = hdr->generation;
+            for (std::uint32_t i = 0; i < hdr->count; ++i) {
+              if (pending->snap_entries.size() >= kMaxSnapshotEntries) {
+                pending->stream_ok = false;
+                break;
+              }
+              auto e = proto::read_snapshot_entry(r);
+              if (!e) {
+                pending->stream_ok = false;
+                break;
+              }
+              pending->snap_names.emplace_back(e->name);
+              pending->snap_entries.push_back(SnapshotEntry{e->parent, {}, e->attr});
+            }
+          } else {
+            pending->stream_ok = false;
+          }
+          const bool more = (f->header.flags & proto::kFlagMore) != 0;
+          if (!more || !pending->stream_ok) {
+            pending->type = proto::MsgType::Snapshot;
+            pending->done = true;
+            complete = true;
+          }
+        }
+        if (complete) {
+          {
+            std::lock_guard lock(pending_mu_);
+            pending_.erase(f->header.request_id);
+          }
+          pending->cv.notify_one();
+        }
+        continue;
+      }
+
       {
         std::lock_guard lock(pending->mu);
-        pending->snap_bytes += f->payload.size();
-        proto::Reader r(f->payload);
-        // A server that never clears the more-frames flag would otherwise grow
-        // these two vectors without limit.
-        if (pending->snap_bytes > kMaxSnapshotBytes) {
-          pending->stream_ok = false;
-        } else if (auto hdr = proto::read_snapshot_header(r)) {
-          pending->snap_generation = hdr->generation;
-          for (std::uint32_t i = 0; i < hdr->count; ++i) {
-            if (pending->snap_entries.size() >= kMaxSnapshotEntries) {
-              pending->stream_ok = false;
-              break;
-            }
-            auto e = proto::read_snapshot_entry(r);
-            if (!e) {
-              pending->stream_ok = false;
-              break;
-            }
-            pending->snap_names.emplace_back(e->name);
-            pending->snap_entries.push_back(SnapshotEntry{e->parent, {}, e->attr});
-          }
-        } else {
-          pending->stream_ok = false;
-        }
-        const bool more = (f->header.flags & proto::kFlagMore) != 0;
-        if (!more || !pending->stream_ok) {
-          pending->type = proto::MsgType::Snapshot;
-          pending->done = true;
-          complete = true;
-        }
+        pending->type = f->header.type;
+        pending->payload.assign(f->payload.begin(), f->payload.end());
+        pending->done = true;
       }
-      if (complete) {
-        {
-          std::lock_guard lock(pending_mu_);
-          pending_.erase(f->header.request_id);
-        }
-        pending->cv.notify_one();
-      }
-      continue;
+      pending->cv.notify_one();
     }
-
+    // One channel is gone. Without a dialer that is the end of the client.
+    // With one, the mirror and cache stay; requests wait for the reconnect
+    // thread to bring up a new channel, and this thread resumes on it.
+    if (closed_ || !dialer_) break;
+    std::uint64_t epoch = 0;
     {
-      std::lock_guard lock(pending->mu);
-      pending->type = f->header.type;
-      pending->payload.assign(f->payload.begin(), f->payload.end());
-      pending->done = true;
+      std::lock_guard lock(link_mu_);
+      link_down_.store(true);  // before failing pending requests, so their retries wait
+      epoch = channel_epoch_;
     }
-    pending->cv.notify_one();
+    fail_all_pending();
+    {
+      std::unique_lock lock(link_mu_);
+      rc_requested_ = true;
+      link_cv_.notify_all();
+      link_cv_.wait(lock, [&] { return closed_.load() || channel_epoch_ != epoch; });
+    }
   }
   closed_ = true;
   fail_all_pending();

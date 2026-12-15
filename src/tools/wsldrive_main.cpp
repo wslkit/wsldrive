@@ -142,6 +142,7 @@ void usage() {
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
       "  wsldrive mount <mountpoint> --connect <endpoint> [--writeback] [--no-prefetch] [--no-inotify|--no-notify]\n"
+      "                       [--no-reconnect] [--reconnect-timeout S]   (default: reconnect, 30 s wait)\n"
       "                                                       (attach to an agent)\n"
 #endif
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
@@ -424,6 +425,8 @@ int main(int argc, char** argv) {
     bool prefetch = true;
     bool notify_changes = true;
     bool ntfs_metadata = false;
+    bool reconnect = true;
+    std::chrono::milliseconds reconnect_wait = std::chrono::seconds(30);
     std::string vm_guid;
     for (int i = 3; i < argc; ++i) {
       const std::string_view a = argv[i];
@@ -442,6 +445,10 @@ int main(int argc, char** argv) {
         win_agent = val();
       else if (a == "--writeback")
         writeback = true;
+      else if (a == "--no-reconnect")
+        reconnect = false;
+      else if (a == "--reconnect-timeout")
+        reconnect_wait = std::chrono::seconds(std::stoul(val()));
       else if (a == "--no-prefetch")
         prefetch = false;
       else if (a == "--metadata")
@@ -466,6 +473,7 @@ int main(int argc, char** argv) {
 #ifdef WSLDRIVE_HAVE_WINFSP
     // Auto-launch mode (Windows only): start wsldrived in the distro, then connect.
     wsld::platform::WslAgent agent;
+    std::optional<wsld::platform::WslAgentSpec> agent_spec;  // kept to relaunch the agent on reconnect
     if (have_distro) {
       if (wsl_root.empty()) {
         std::fprintf(stderr, "wsldrive: --wsl-root is required with --distro\n");
@@ -511,6 +519,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "wsldrive: failed to launch agent in distro '%s'\n", distro.c_str());
         return 1;
       }
+      agent_spec = spec;
       if (!hvsocket) connect = "tcp://127.0.0.1:" + std::to_string(port);
       std::printf("launched agent in %s over %s, waiting for it to listen...\n",
                   distro.empty() ? "(default distro)" : distro.c_str(), hvsocket ? "hvsocket" : "tcp");
@@ -549,6 +558,7 @@ int main(int argc, char** argv) {
     // (via interop) to serve a Windows path and dial back in.
     std::string win_agent_connect;
     wsld::platform::WinAgent win_proc;
+    std::optional<wsld::platform::WinAgentSpec> win_spec;  // kept to relaunch the agent on reconnect
     if (!win_root.empty()) {
       if (win_agent.empty()) {
         std::fprintf(stderr, "wsldrive: --win-agent <path-to-wsldrived.exe> is required with --win-root\n");
@@ -578,6 +588,7 @@ int main(int argc, char** argv) {
 
     std::string source;
     wsld::Result<wsld::net::Socket> sock = wsld::fail(wsld::Errc::ConnectionClosed);
+    std::optional<wsld::net::Listener> mount_listener;  // kept so a relaunched agent can dial in again
     if (!listen.empty()) {
       // Wait for the agent to dial in (used when the agent cannot accept inbound
       // connections, e.g. a Windows agent reaching a WSL client past the firewall).
@@ -599,13 +610,12 @@ int main(int argc, char** argv) {
       // The listener is up, so launch the Windows agent to dial back in now (an
       // AF_HYPERV connect would block if it were started before we were listening).
       if (!win_agent_connect.empty()) {
-        if (auto r = win_proc.start(
-                {.exe = win_agent,
-                 .win_root = win_root,
-                 .connect = win_agent_connect,
-                 .token = auth_token,
-                 .metadata = ntfs_metadata});
-            !r) {
+        win_spec = wsld::platform::WinAgentSpec{.exe = win_agent,
+                                                .win_root = win_root,
+                                                .connect = win_agent_connect,
+                                                .token = auth_token,
+                                                .metadata = ntfs_metadata};
+        if (auto r = win_proc.start(*win_spec); !r) {
           std::fprintf(stderr, "wsldrive: failed to launch Windows agent '%s'\n", win_agent.c_str());
           return 1;
         }
@@ -621,6 +631,7 @@ int main(int argc, char** argv) {
         }
         if (s.error() != wsld::Errc::Timeout) break;
       }
+      mount_listener.emplace(std::move(*l));
     } else {
       auto ep = wsld::net::Endpoint::parse(connect);
       if (!ep) {
@@ -644,6 +655,45 @@ int main(int argc, char** argv) {
     }
     wsld::agent::RemoteRoot root(std::make_unique<wsld::net::FrameChannel>(std::move(*sock)));
     root.set_auth_token(auth_token);
+    // #128: a dropped connection is a pause. Re-dial the way the mount was
+    // made: relaunch an agent this process started (it exits with its session,
+    // --exit-when-idle), then connect to it, or wait for it to dial back in.
+    if (reconnect) {
+      root.enable_reconnect(
+          [&]() -> wsld::Result<std::unique_ptr<wsld::net::FrameChannel>> {
+            if (g_mount_stop.load()) return wsld::fail(wsld::Errc::ConnectionClosed);
+#ifdef WSLDRIVE_HAVE_WINFSP
+            if (agent_spec) {
+              agent.stop();
+              if (!agent.start(*agent_spec)) return wsld::fail(wsld::Errc::IoError);
+              if (hvsocket) std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // see above
+            }
+#endif
+#if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
+            if (win_spec) {
+              win_proc.stop();
+              if (!win_proc.start(*win_spec)) return wsld::fail(wsld::Errc::IoError);
+            }
+#endif
+            if (mount_listener) {
+              for (int i = 0; i < 50 && !g_mount_stop.load(); ++i) {  // ~10 s for the agent to dial in
+                auto s = mount_listener->accept(std::chrono::milliseconds(200));
+                if (s) return std::make_unique<wsld::net::FrameChannel>(std::move(*s));
+                if (s.error() != wsld::Errc::Timeout) return wsld::fail(s.error());
+              }
+              return wsld::fail(wsld::Errc::Timeout);
+            }
+            auto rep = wsld::net::Endpoint::parse(connect);
+            if (!rep) return wsld::fail(wsld::Errc::InvalidArgument);
+            for (int i = 0; i < 50 && !g_mount_stop.load(); ++i) {  // ~5 s for a relaunched agent to listen
+              auto s = wsld::net::connect(*rep);
+              if (s) return std::make_unique<wsld::net::FrameChannel>(std::move(*s));
+              std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            return wsld::fail(wsld::Errc::ConnectionClosed);
+          },
+          reconnect_wait);
+    }
     if (auto h = root.connect(); !h) {
       std::fprintf(stderr, "wsldrive: handshake failed: %s\n", wsld::to_string(h.error()));
       return 1;
@@ -677,11 +727,17 @@ int main(int argc, char** argv) {
 #endif
     std::fflush(stdout);
     std::uint64_t rescans_seen = 0, rescan_failures_seen = 0;
+    bool was_reconnecting = false;
     while (fm.mounted() && root.connected() && !g_mount_stop.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       // A rescan means the agent's watcher lost events and the mirror was
       // rebuilt from a fresh snapshot; worth a line in the log, since heavy
       // churn on the served tree is exactly when someone would look here.
+      if (const bool now_down = root.reconnecting(); now_down != was_reconnecting) {
+        was_reconnecting = now_down;
+        std::fprintf(stderr, now_down ? "wsldrive: connection to the agent lost; reconnecting...\n"
+                                      : "wsldrive: reconnected; mirror refreshed\n");
+      }
       const auto st = root.stats();
       if (st.rescans != rescans_seen || st.rescan_failures != rescan_failures_seen) {
         rescans_seen = st.rescans;
