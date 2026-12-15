@@ -237,6 +237,154 @@ Result<std::vector<std::byte>> RemoteRoot::read_remote(std::string_view path, st
   return std::vector<std::byte>(resp->data.begin(), resp->data.end());
 }
 
+Result<std::size_t> RemoteRoot::read_remote_into(std::string_view path, std::uint64_t offset,
+                                                 std::span<std::byte> out, std::chrono::milliseconds timeout) {
+  if (out.empty()) return std::size_t{0};
+  out = out.first(std::min<std::size_t>(out.size(), 0xFFFFFFFFu));
+  std::vector<std::byte> payload;
+  proto::Writer w(payload);
+  proto::write_read_request(
+      w, proto::ReadRequest{.path = path, .offset = offset, .length = static_cast<std::uint32_t>(out.size())});
+  auto p = request(proto::MsgType::ReadRequest, payload, timeout, /*streaming=*/false, out);
+  if (!p) return fail(p.error());
+  if ((*p)->type != proto::MsgType::ReadResponse || !(*p)->read_ok) return fail(Errc::ProtocolError);
+  return (*p)->read_len;
+}
+
+std::shared_ptr<RemoteRoot::Pending> RemoteRoot::send_chunk_request(std::string_view path, std::uint64_t offset,
+                                                                   std::uint32_t length) {
+  if (closed_ || link_down_.load()) return nullptr;  // a reconnecting link is the direct path's to wait for
+  std::vector<std::byte> payload;
+  proto::Writer w(payload);
+  proto::write_read_request(w, proto::ReadRequest{.path = path, .offset = offset, .length = length});
+  auto pending = std::make_shared<Pending>();
+  pending->owned = std::make_unique_for_overwrite<std::byte[]>(length);
+  pending->read_dest = std::span<std::byte>(pending->owned.get(), length);
+  const std::uint64_t id = next_request_.fetch_add(1);
+  {
+    std::lock_guard lock(pending_mu_);
+    pending_.emplace(id, pending);
+  }
+  if (!channel()->send(proto::MsgType::ReadRequest, id, payload)) {
+    std::lock_guard lock(pending_mu_);
+    pending_.erase(id);
+    return nullptr;
+  }
+  return pending;
+}
+
+Result<std::size_t> RemoteRoot::read_streamed(std::string_view key, std::int64_t mtime_ns, std::uint64_t size,
+                                              std::uint64_t offset, std::span<std::byte> out,
+                                              std::chrono::milliseconds timeout) {
+  constexpr std::uint64_t kNowhere = ~std::uint64_t{0};
+  std::shared_ptr<ReadStream> s;
+  {
+    std::lock_guard lock(streams_mu_);
+    auto it = streams_.find(key);
+    if (it == streams_.end()) {
+      if (streams_.size() >= kMaxStreams) {
+        streams_.erase(std::ranges::min_element(
+            streams_, [](const auto& a, const auto& b) { return a.second->last_used < b.second->last_used; }));
+      }
+      it = streams_.emplace(std::string(key), std::make_shared<ReadStream>()).first;
+      it->second->next = kNowhere;
+    }
+    s = it->second;
+    s->last_used = ++stream_clock_;
+  }
+
+  std::unique_lock lock(s->mu);
+  if (s->mtime_ns != mtime_ns || s->size != size) {  // the file changed: nothing read ahead is valid
+    s->chunks.clear();
+    s->depth = 1;
+    s->next = kNowhere;
+    s->mtime_ns = mtime_ns;
+    s->size = size;
+  }
+  const std::uint64_t end = offset + out.size();
+  if (offset != s->next) {
+    // Not sequential (or the first read): read directly, and remember where a
+    // sequential reader would come next. The chunks of a stream this reader
+    // left are dropped; their replies land in buffers they own.
+    s->chunks.clear();
+    s->depth = 1;
+    s->next = end;
+    lock.unlock();
+    return read_remote_into(key, offset, out, timeout);
+  }
+
+  std::uint64_t pos = offset;
+  std::size_t done = 0;
+  bool failed = false;
+  while (!s->chunks.empty() && s->chunks.front().offset + s->chunks.front().length <= pos) s->chunks.pop_front();
+  if (!s->chunks.empty() && s->chunks.front().offset > pos) s->chunks.clear();
+  if (s->chunks.empty()) s->fetched_to = pos;
+  std::size_t sent = 0;
+  const auto top_up = [&] {
+    while (s->chunks.size() < s->depth && s->fetched_to < size) {
+      const auto len = static_cast<std::uint32_t>(std::min<std::uint64_t>(kStreamChunk, size - s->fetched_to));
+      auto p = send_chunk_request(key, s->fetched_to, len);
+      if (!p) break;
+      s->chunks.push_back(StreamChunk{s->fetched_to, len, std::move(p)});
+      s->fetched_to += len;
+      ++sent;
+    }
+  };
+  top_up();
+  while (pos < end && !s->chunks.empty()) {
+    const StreamChunk& c = s->chunks.front();
+    Pending& p = *c.pending;
+    {
+      std::unique_lock pl(p.mu);
+      if (!p.cv.wait_for(pl, timeout, [&] { return p.done; })) {
+        failed = true;
+        break;
+      }
+    }
+    // An Error reply or a lost link: the direct read below reports or retries it.
+    if (p.type != proto::MsgType::ReadResponse || !p.read_ok) {
+      failed = true;
+      break;
+    }
+    const std::uint64_t have_end = c.offset + p.read_len;
+    if (pos < have_end) {
+      const auto n = static_cast<std::size_t>(std::min(end, have_end) - pos);
+      std::memcpy(out.data() + done, p.owned.get() + (pos - c.offset), n);
+      done += n;
+      pos += n;
+    }
+    if (pos < c.offset + c.length && p.read_len == c.length) break;  // the read ends inside this chunk
+    // Spent, or short: the file is shorter than the mirror says, so nothing
+    // after it is worth waiting for; the direct read below settles the end.
+    const bool short_chunk = p.read_len < c.length;
+    s->chunks.pop_front();
+    if (short_chunk) {
+      failed = true;
+      break;
+    }
+    top_up();
+  }
+  if (failed) {
+    s->chunks.clear();
+    s->depth = 1;
+  } else {
+    s->depth = std::min(s->depth * 2, kStreamDepth);
+  }
+  s->next = end;
+  {
+    std::lock_guard st(stats_mu_);
+    stats_.read_ahead_chunks += sent;
+    if (done != 0) ++stats_.read_ahead_hits;
+  }
+  if (pos >= end) return done;
+  // Whatever the chunks did not cover - past the size the mirror knows, or
+  // after a failed chunk - is read directly, as without read-ahead.
+  lock.unlock();
+  auto rest = read_remote_into(key, pos, out.subspan(done), timeout);
+  if (!rest) return fail(rest.error());
+  return done + *rest;
+}
+
 namespace {
 std::vector<std::byte> slice(const std::vector<std::byte>& data, std::uint64_t offset, std::uint32_t length) {
   if (offset >= data.size()) return {};
@@ -301,8 +449,12 @@ Result<std::size_t> RemoteRoot::read_into(std::string_view path, std::uint64_t o
       return n;
     }
   }
-  // Miss (or an uncacheable file): reuse the read path with the canonical
-  // spelling, so it caches under the key this function will look for next time.
+  // Not in the mirror: straight from the reply frame into `out`. Too big for
+  // the cache: read ahead of a sequential reader, else the same direct read.
+  if (!t.is_file) return read_remote_into(key, offset, out, timeout);
+  if (t.size > kMaxCacheableFile) return read_streamed(key, t.mtime_ns, t.size, offset, out, timeout);
+  // Miss: reuse the read path with the canonical spelling, so it caches under
+  // the key this function will look for next time.
   auto data = read(key, offset, static_cast<std::uint32_t>(std::min<std::size_t>(out.size(), 0xFFFFFFFFu)), timeout);
   if (!data) return fail(data.error());
   const std::size_t n = std::min(out.size(), data->size());
@@ -1038,7 +1190,8 @@ bool RemoteRoot::wait_link_up(std::chrono::milliseconds wait) {
 }
 
 Result<std::shared_ptr<RemoteRoot::Pending>> RemoteRoot::request(proto::MsgType type, std::span<const std::byte> payload,
-                                                                std::chrono::milliseconds timeout, bool streaming) {
+                                                                std::chrono::milliseconds timeout, bool streaming,
+                                                                std::span<std::byte> read_dest) {
   // A read-only request cut off by a lost link is sent again once the link is
   // back; three tries covers a link that drops again during the retry.
   const int attempts = dialer_ && !t_reconnecting && is_idempotent(type) ? 3 : 1;
@@ -1048,6 +1201,7 @@ Result<std::shared_ptr<RemoteRoot::Pending>> RemoteRoot::request(proto::MsgType 
     const std::uint64_t id = next_request_.fetch_add(1);
     auto pending = std::make_shared<Pending>();
     pending->streaming = streaming;
+    pending->read_dest = read_dest;
     {
       std::lock_guard lock(pending_mu_);
       pending_.emplace(id, pending);
@@ -1066,6 +1220,7 @@ Result<std::shared_ptr<RemoteRoot::Pending>> RemoteRoot::request(proto::MsgType 
     }
     std::unique_lock lock(pending->mu);
     if (!pending->cv.wait_for(lock, timeout, [&] { return pending->done; })) {
+      pending->read_dest = {};  // the caller's buffer may be gone by the time a late reply lands
       std::lock_guard plock(pending_mu_);
       pending_.erase(id);
       return fail(Errc::Timeout);
@@ -1155,7 +1310,17 @@ void RemoteRoot::reader_loop() {
       {
         std::lock_guard lock(pending->mu);
         pending->type = f->header.type;
-        pending->payload.assign(f->payload.begin(), f->payload.end());
+        if (f->header.type == proto::MsgType::ReadResponse && !pending->read_dest.empty()) {
+          // One copy, frame to caller, instead of frame -> payload -> vector -> caller.
+          proto::Reader r(f->payload);
+          if (auto resp = proto::read_read_response(r)) {
+            pending->read_len = std::min(resp->data.size(), pending->read_dest.size());
+            if (pending->read_len != 0) std::memcpy(pending->read_dest.data(), resp->data.data(), pending->read_len);
+            pending->read_ok = true;
+          }
+        } else {
+          pending->payload.assign(f->payload.begin(), f->payload.end());
+        }
         pending->done = true;
       }
       pending->cv.notify_one();

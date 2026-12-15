@@ -343,7 +343,7 @@ void usage() {
   std::fprintf(stderr, "wsldrive %s\n", std::string(wsld::kVersionString).c_str());
   std::fputs(
       "usage:\n"
-      "  wsldrive fetch (--connect <endpoint> | --listen <endpoint>) [--watch] [--read <path>] [--lookups N]\n"
+      "  wsldrive fetch (--connect <endpoint> | --listen <endpoint>) [--watch] [--read <path> [--chunk KiB]] [--lookups N]\n"
 #ifdef _WIN32
       "  wsldrive doctor [--distro X] [--hvsocket] [--port N] [--probe-transport] [--pause]\n"
       "  wsldrive probe-transport [--distro X]              (loopback round-trip, ms; for scripts)\n"
@@ -1032,6 +1032,7 @@ int main(int argc, char** argv) {
   std::string connect, listen, read_path;
   bool watch = false;
   long lookups = 0;
+  std::uint32_t chunk_kib = 1024;  // --read: request size, as a mount would issue them
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
     auto next = [&]() -> std::string {
@@ -1049,6 +1050,8 @@ int main(int argc, char** argv) {
       watch = true;
     else if (a == "--read")
       read_path = next();
+    else if (a == "--chunk")
+      chunk_kib = static_cast<std::uint32_t>(std::stoul(next()));
     else if (a == "--lookups")
       lookups = std::stol(next());
     else {
@@ -1152,14 +1155,30 @@ int main(int argc, char** argv) {
   }
 
   if (!read_path.empty()) {
+    // Read the whole file front to back in --chunk sized requests: a mount's
+    // sequential reader, minus the FUSE layer, so the transport can be measured alone.
+    const std::uint32_t chunk = std::max<std::uint32_t>(chunk_kib, 4u) * 1024u;
     const auto t0 = std::chrono::steady_clock::now();
-    auto data = root.read(read_path, 0, 16u << 20);
+    std::uint64_t total = 0;
+    wsld::Errc err{};
+    std::vector<std::byte> buf(chunk);
+    for (;;) {
+      auto n = root.read_into(read_path, total, buf);
+      if (!n) {
+        err = n.error();
+        break;
+      }
+      total += *n;
+      if (*n < chunk) break;
+    }
     const auto dt = std::chrono::steady_clock::now() - t0;
-    if (!data)
-      std::printf("read %s: %s\n", read_path.c_str(), wsld::to_string(data.error()));
+    if (err != wsld::Errc{})
+      std::printf("read %s: %s after %llu bytes\n", read_path.c_str(), wsld::to_string(err),
+                  static_cast<unsigned long long>(total));
     else
-      std::printf("read %s: %zu bytes in %.2f ms (%.1f MiB/s)\n", read_path.c_str(), data->size(), ms(dt),
-                  static_cast<double>(data->size()) / (1024.0 * 1024.0) / (ms(dt) / 1000.0));
+      std::printf("read %s: %llu bytes in %.2f ms (%.1f MiB/s, %u KiB requests)\n", read_path.c_str(),
+                  static_cast<unsigned long long>(total), ms(dt),
+                  static_cast<double>(total) / (1024.0 * 1024.0) / (ms(dt) / 1000.0), chunk / 1024u);
   }
 
   if (watch) {
