@@ -23,11 +23,12 @@ enum class Errc : std::uint8_t {
   Timeout,
   ProtocolError,     // peer sent a well-formed frame we did not expect
   Unauthorized,      // peer did not present the expected authentication token
+  Unavailable,       // the peer is known to be down on purpose (e.g. WSL stopped); do not wait for it
 };
 
 /// Highest valid Errc. Decoders validate a wire error code against this, so a
 /// new value must be added to the enum ABOVE this line.
-inline constexpr Errc kLastErrc = Errc::Unauthorized;
+inline constexpr Errc kLastErrc = Errc::Unavailable;
 
 constexpr const char* to_string(Errc e) noexcept {
   switch (e) {
@@ -48,6 +49,7 @@ constexpr const char* to_string(Errc e) noexcept {
     case Errc::Timeout: return "timeout";
     case Errc::ProtocolError: return "protocol error";
     case Errc::Unauthorized: return "unauthorized";
+    case Errc::Unavailable: return "unavailable";
   }
   return "unknown";
 }

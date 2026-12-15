@@ -1643,6 +1643,18 @@ TEST(WslLaunch, BuildsCommand) {
   EXPECT_EQ(v.find("tcp://"), std::string::npos);
 }
 
+TEST(WslLaunch, FindsADistroInWslListOutput) {
+  const std::string out = "\xEF\xBB\xBFUbuntu\r\n  docker-desktop \r\nkali-linux\r\n";
+  EXPECT_TRUE(platform::distro_listed(out, "ubuntu"));  // case-insensitive, BOM stripped
+  EXPECT_TRUE(platform::distro_listed(out, "docker-desktop"));
+  EXPECT_TRUE(platform::distro_listed(out, "kali-linux"));
+  EXPECT_FALSE(platform::distro_listed(out, "Debian"));
+  EXPECT_FALSE(platform::distro_listed(out, "Ubun"));
+  EXPECT_TRUE(platform::distro_listed(out, ""));  // the default distro: anything running
+  EXPECT_FALSE(platform::distro_listed("", ""));
+  EXPECT_FALSE(platform::distro_listed("\r\n", ""));
+}
+
 #else
 TEST(WinLaunch, BuildsCommand) {
   const std::string cmd = platform::build_win_agent_command(
@@ -1900,6 +1912,57 @@ TEST_F(AgentTest, RequestsFailAfterTheReconnectWaitWhenNothingAnswers) {
   // Cached metadata still answers while the link is down.
   EXPECT_TRUE(c->with_tree([](const MetadataTree& t) { return t.lookup("README.md").has_value(); }));
   c->close();  // must not hang with the reconnect thread mid-backoff
+}
+
+// #129: when the peer is down on purpose (WSL stopped, and the mount may not
+// start it), requests fail at once instead of waiting out the reconnect window,
+// cached data keeps being served, and the mount comes back when the peer does.
+TEST_F(AgentTest, AnUnavailablePeerFailsFastAndServesTheCacheUntilItReturns) {
+  auto srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  std::mutex ep_mu;
+  net::Endpoint ep = srv->endpoint();
+  std::atomic<bool> awake{false};
+  auto c = connect_client(ep);
+  ASSERT_NE(c, nullptr);
+  c->enable_reconnect(
+      [&]() -> Result<std::unique_ptr<net::FrameChannel>> {
+        if (!awake) return fail(Errc::Unavailable);
+        std::lock_guard lock(ep_mu);
+        auto s = net::connect(ep);
+        if (!s) return fail(s.error());
+        return std::make_unique<net::FrameChannel>(std::move(*s));
+      },
+      30s);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  ASSERT_TRUE(c->read("README.md", 0, 4096).has_value());  // now cached
+
+  srv.reset();
+  for (int i = 0; i < 300 && !c->peer_unavailable(); ++i) std::this_thread::sleep_for(10ms);
+  ASSERT_TRUE(c->peer_unavailable());
+  EXPECT_TRUE(c->reconnecting());
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r = c->mkdir("never");
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s) << "must not wait out the 30 s window";
+  ASSERT_FALSE(r.has_value());
+  EXPECT_EQ(r.error(), Errc::Unavailable);
+  auto cached = c->read("README.md", 0, 4096);
+  ASSERT_TRUE(cached.has_value()) << to_string(cached.error());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(cached->data()), cached->size()), "# readme\n");
+  EXPECT_TRUE(c->with_tree([](const MetadataTree& t) { return t.lookup("README.md").has_value(); }));
+
+  // The peer comes back on its own (someone started WSL).
+  srv = std::make_unique<LoopbackServer>(root_, /*watch=*/false);
+  {
+    std::lock_guard lock(ep_mu);
+    ep = srv->endpoint();
+  }
+  awake = true;
+  for (int i = 0; i < 1000 && c->reconnecting(); ++i) std::this_thread::sleep_for(10ms);
+  ASSERT_FALSE(c->reconnecting()) << "did not come back within 10 s";
+  EXPECT_FALSE(c->peer_unavailable());
+  EXPECT_TRUE(c->mkdir("made-after-wake").has_value());
 }
 
 TEST_F(AgentTest, WithoutReconnectALostLinkClosesTheClient) {

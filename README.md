@@ -268,6 +268,15 @@ A request that waits longer than 30 s fails with `EIO`; `--reconnect-timeout S` 
 requests cut off mid-flight are retried. A write in flight at that moment fails, because the client
 cannot tell whether it reached the disk.
 
+**A mounted drive never starts WSL by itself.** If the agent went away because WSL itself stopped
+(`wsl --shutdown`, the idle timeout, an update), a `--distro` mount does not relaunch it. Relaunching
+goes through `wsl.exe`, which would boot the VM again, and a scanner or indexer touching the drive
+would then keep WSL running for good ([microsoft/WSL#42511](https://github.com/microsoft/WSL/issues/42511)).
+Until something else starts the distro, the drive keeps listing directories and serving files it has
+cached, and everything else fails at once instead of after the 30 s wait. The client checks with
+`wsl -l --running`, which does not start the VM. When the distro is running again, the agent is
+relaunched and the drive is back to read-write. `--wake-wsl` restores relaunching right away.
+
 ### Direction B — mount a Windows drive inside WSL
 
 One command, run in WSL (launches the Windows agent via interop and mounts over hvsocket):

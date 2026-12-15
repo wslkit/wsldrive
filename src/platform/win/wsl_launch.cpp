@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -96,36 +97,59 @@ namespace {
 // is definitely not installed (as opposed to merely not started yet). Returns
 // false on any uncertainty (couldn't enumerate), so callers never fast-fail on a
 // transient early-boot hiccup.
-bool distro_definitely_absent(const std::string& distro) {
-  if (distro.empty()) return false;  // default distro: cannot name-check
-  ::_putenv_s("WSL_UTF8", "1");      // make wsl.exe emit UTF-8, not UTF-16
-  std::FILE* pipe = ::_popen("wsl.exe -l -q 2>NUL", "r");
-  if (pipe == nullptr) return false;
+// `wsl.exe <args>` output as UTF-8, or nullopt when it could not be run or
+// exited non-zero.
+std::optional<std::string> wsl_list(const char* cmd) {
+  ::_putenv_s("WSL_UTF8", "1");  // make wsl.exe emit UTF-8, not UTF-16
+  std::FILE* pipe = ::_popen(cmd, "r");
+  if (pipe == nullptr) return std::nullopt;
   std::string out;
   char buf[512];
   while (std::fgets(buf, sizeof(buf), pipe) != nullptr) out += buf;
-  const int rc = ::_pclose(pipe);
-  if (rc != 0 || out.empty()) return false;  // could not enumerate -> unknown
-  if (out.size() >= 3 && static_cast<unsigned char>(out[0]) == 0xEF) out.erase(0, 3);  // strip UTF-8 BOM
-  auto lower = [](std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
+  if (::_pclose(pipe) != 0) return std::nullopt;
+  return out;
+}
+
+// True only when `wsl -l -q` succeeds AND does not list `distro` — i.e. the distro
+// is definitely not installed (as opposed to merely not started yet). Returns
+// false on any uncertainty (couldn't enumerate), so callers never fast-fail on a
+// transient early-boot hiccup.
+bool distro_definitely_absent(const std::string& distro) {
+  if (distro.empty()) return false;  // default distro: cannot name-check
+  const auto out = wsl_list("wsl.exe -l -q 2>NUL");
+  if (!out || out->empty()) return false;  // could not enumerate -> unknown
+  return !distro_listed(*out, distro);
+}
+}  // namespace
+
+bool distro_listed(std::string_view out, std::string_view distro) {
+  if (out.size() >= 3 && static_cast<unsigned char>(out[0]) == 0xEF) out.remove_prefix(3);  // UTF-8 BOM
+  const auto lower = [](std::string_view s) {
+    std::string r(s);
+    for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
   };
   const std::string want = lower(distro);
   std::size_t start = 0;
   for (std::size_t i = 0; i <= out.size(); ++i) {
     if (i == out.size() || out[i] == '\n') {
-      std::string line(out, start, i - start);
-      while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\0')) line.pop_back();
-      std::size_t b = 0;
-      while (b < line.size() && line[b] == ' ') ++b;
-      if (lower(line.substr(b)) == want) return false;  // present
+      std::string_view line = out.substr(start, i - start);
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\0')) line.remove_suffix(1);
+      while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
+      if (want.empty() ? !line.empty() : lower(line) == want) return true;
       start = i + 1;
     }
   }
-  return true;  // enumerated fine, distro not among them
+  return false;
 }
-}  // namespace
+
+std::optional<bool> distro_running(const std::string& distro) {
+  // Listing does not start the VM. With nothing running, recent wsl.exe exits
+  // non-zero ("There are no running distributions"); treat that as "no".
+  const auto out = wsl_list("wsl.exe -l --running -q 2>NUL");
+  if (!out) return wsl_list("wsl.exe -l -q 2>NUL") ? std::optional<bool>(false) : std::nullopt;
+  return distro_listed(*out, distro);
+}
 
 bool wait_wsl_ready(const std::string& distro, std::chrono::milliseconds timeout) {
   if (distro_definitely_absent(distro)) return false;  // fast-fail: not installed

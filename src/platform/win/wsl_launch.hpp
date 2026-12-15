@@ -4,7 +4,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace wsld::platform {
 
@@ -28,6 +30,15 @@ struct WslAgentSpec {
 /// Builds the `wsl.exe ...` command line that launches the agent. Pure, so the
 /// argument construction can be unit-tested without spawning anything.
 [[nodiscard]] std::string build_wsl_command(const WslAgentSpec& spec);
+
+/// True when `wsl.exe -l -q` style output (one name per line, maybe a UTF-8 BOM,
+/// CRLF, padding) lists `distro`, case-insensitively. An empty `distro` (the
+/// default one) matches any listed name. Pure, for unit tests.
+[[nodiscard]] bool distro_listed(std::string_view list_output, std::string_view distro);
+
+/// Whether `distro` (empty = any) is running, from `wsl.exe -l --running`, which
+/// does not start the VM. nullopt when wsl.exe could not answer.
+[[nodiscard]] std::optional<bool> distro_running(const std::string& distro);
 
 /// Waits until the distro answers `wsl.exe -e true` (i.e. the utility VM and the
 /// distro have started), retrying until success or `timeout`. Returns true once
