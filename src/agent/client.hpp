@@ -52,6 +52,10 @@ class RemoteRoot {
     std::uint64_t rescan_failures = 0;
     // Times the connection was lost and re-established (enable_reconnect).
     std::uint64_t reconnects = 0;
+    // Large-file read-ahead (#131): chunks requested ahead of a sequential
+    // reader, and reads served from them without a round-trip of their own.
+    std::uint64_t read_ahead_chunks = 0;
+    std::uint64_t read_ahead_hits = 0;
   };
 
   /// One far-side change this client actually applied to its mirror, described
@@ -230,12 +234,62 @@ class RemoteRoot {
     std::size_t snap_bytes = 0;
     std::vector<std::string> snap_names;      // owns entry names across frames
     std::vector<SnapshotEntry> snap_entries;  // .name filled in by the caller at the end
+    // A read whose data the reader thread copies straight from the frame into
+    // the caller's buffer (read_into), instead of into `payload` and on from
+    // there. Written under `mu`; a caller that gives up clears it under `mu`,
+    // so a late reply can never write into a buffer that is gone.
+    std::span<std::byte> read_dest;
+    std::size_t read_len = 0;
+    bool read_ok = false;
+    // The buffer read_dest points into, when the request owns it (a
+    // read-ahead chunk nobody may be waiting for any more).
+    std::unique_ptr<std::byte[]> owned;
   };
 
   [[nodiscard]] Result<std::shared_ptr<Pending>> request(proto::MsgType type, std::span<const std::byte> payload,
-                                                         std::chrono::milliseconds timeout, bool streaming = false);
+                                                         std::chrono::milliseconds timeout, bool streaming = false,
+                                                         std::span<std::byte> read_dest = {});
   [[nodiscard]] Result<std::vector<std::byte>> read_remote(std::string_view path, std::uint64_t offset,
                                                            std::uint32_t length, std::chrono::milliseconds timeout);
+  [[nodiscard]] Result<std::size_t> read_remote_into(std::string_view path, std::uint64_t offset,
+                                                     std::span<std::byte> out, std::chrono::milliseconds timeout);
+
+  // --- sequential read-ahead for files too big for the read cache (#131) ---
+  // A file read front to back gets chunk requests in flight ahead of the
+  // reader, up to kStreamDepth of them, and its reads are served from chunks
+  // that have already arrived: a reader issuing 64 KiB requests is no longer
+  // bound by one round-trip each, and the link never idles between requests.
+  // A read anywhere else reads directly, as before.
+  static constexpr std::uint32_t kStreamChunk = 1u << 20;
+  static constexpr std::size_t kStreamDepth = 8;
+  static constexpr std::size_t kMaxStreams = 8;  // files read ahead at once; at most 64 MiB in flight
+  struct StreamChunk {
+    std::uint64_t offset = 0;
+    std::uint32_t length = 0;
+    std::shared_ptr<Pending> pending;  // owns the chunk's buffer
+  };
+  struct ReadStream {
+    std::mutex mu;  // one reader of a file at a time; they are sequential anyway
+    std::int64_t mtime_ns = 0;
+    std::uint64_t size = 0;
+    std::uint64_t next = 0;        // where a sequential reader reads next
+    std::uint64_t fetched_to = 0;  // end of the last chunk requested
+    std::size_t depth = 1;         // doubles up to kStreamDepth while the reader stays sequential
+    std::deque<StreamChunk> chunks;
+    std::uint64_t last_used = 0;  // guarded by streams_mu_
+  };
+  std::mutex streams_mu_;
+  std::unordered_map<std::string, std::shared_ptr<ReadStream>, StringHash, std::equal_to<>> streams_;
+  std::uint64_t stream_clock_ = 0;  // guarded by streams_mu_
+  // `mtime_ns` and `size` are the file's version in the mirror; a stream for
+  // another version is discarded.
+  [[nodiscard]] Result<std::size_t> read_streamed(std::string_view key, std::int64_t mtime_ns, std::uint64_t size,
+                                                  std::uint64_t offset, std::span<std::byte> out,
+                                                  std::chrono::milliseconds timeout);
+  // Sends a read for one chunk into a buffer the request owns, without waiting.
+  // nullptr when it could not be sent (the caller reads directly instead).
+  [[nodiscard]] std::shared_ptr<Pending> send_chunk_request(std::string_view path, std::uint64_t offset,
+                                                           std::uint32_t length);
   void reader_loop();
   void apply_invalidation(std::span<const std::byte> payload);
   void fail_all_pending();

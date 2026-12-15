@@ -592,6 +592,26 @@ bool seek_to(std::FILE* fp, std::uint64_t offset) noexcept {
 #endif
 }
 
+// A frame-sized scratch buffer that is never zero-filled. A session thread
+// keeps one for its read replies (up to kKeep bytes); a bigger reply uses a
+// buffer of its own, so one 64 MiB read does not pin 64 MiB per thread.
+class FrameBuffer {
+ public:
+  static constexpr std::size_t kKeep = 16u << 20;
+
+  [[nodiscard]] std::byte* reserve(std::size_t n) {
+    if (n > cap_) {
+      data_ = std::make_unique_for_overwrite<std::byte[]>(n);
+      cap_ = n;
+    }
+    return data_.get();
+  }
+
+ private:
+  std::unique_ptr<std::byte[]> data_;
+  std::size_t cap_ = 0;
+};
+
 std::FILE* fopen_with_retry(const std::filesystem::path& p, const char* mode) {
 
   std::FILE* fp = nullptr;
@@ -861,7 +881,17 @@ Result<void> RootServer::send_read(const net::Frame& f, net::FrameChannel& ch) {
   const std::uint64_t want = std::min<std::uint64_t>(q->length, size - offset);
   if (want > proto::kMaxPayload - 64) return send_error(f.header.request_id, Errc::TooLarge, "read too large", ch);
 
-  std::vector<std::byte> data(static_cast<std::size_t>(want));
+  // The reply is laid out in one buffer and the file is read straight into its
+  // data field: no allocation, zero-fill or copy between buffers per read
+  // (#131). The data sits at a fixed offset; the header and the variable-length
+  // prefix go right in front of it once the read has said how much it got.
+  constexpr std::size_t kPrefixRoom = proto::kHeaderSize + 8 + 10;  // header, u64 size, varint length
+  const std::size_t need = kPrefixRoom + static_cast<std::size_t>(want);
+  thread_local FrameBuffer reusable;
+  FrameBuffer oneoff;
+  std::byte* const base = (need <= FrameBuffer::kKeep ? reusable : oneoff).reserve(need);
+  std::byte* const data = base + kPrefixRoom;
+  std::size_t got = 0;
   if (want != 0) {
 #ifdef _WIN32
     std::FILE* fp = _wfopen(full.c_str(), L"rb");
@@ -869,17 +899,28 @@ Result<void> RootServer::send_read(const net::Frame& f, net::FrameChannel& ch) {
     std::FILE* fp = std::fopen(full.c_str(), "rb");
 #endif
     if (fp == nullptr) return send_error(f.header.request_id, Errc::IoError, rel, ch);
-    if (!seek_to(fp, offset)) {  // unchecked, this would read from 0 and answer with the wrong bytes
+    std::setvbuf(fp, nullptr, _IONBF, 0);  // read into the frame, not through stdio's own buffer
+    if (!seek_to(fp, offset)) {            // unchecked, this would read from 0 and answer with the wrong bytes
       std::fclose(fp);
       return send_error(f.header.request_id, Errc::IoError, rel, ch);
     }
-    const std::size_t got = std::fread(data.data(), 1, data.size(), fp);
+    got = std::fread(data, 1, static_cast<std::size_t>(want), fp);
     std::fclose(fp);
-    data.resize(got);
   }
-  return ch.send_with(proto::MsgType::ReadResponse, f.header.request_id, [&](proto::Writer& w) {
-    proto::write_read_response(w, proto::ReadResponse{.file_size = size, .data = data});
-  });
+  // Same bytes as write_read_response: u64 file size, then the data as a blob.
+  std::vector<std::byte> prefix;
+  prefix.reserve(18);
+  proto::Writer w(prefix);
+  w.u64(size);
+  w.varint(got);
+  std::byte* const start = data - prefix.size() - proto::kHeaderSize;
+  proto::FrameHeader h;
+  h.type = proto::MsgType::ReadResponse;
+  h.payload_len = static_cast<std::uint32_t>(prefix.size() + got);
+  h.request_id = f.header.request_id;
+  proto::encode_header(h, std::span<std::byte, proto::kHeaderSize>(start, proto::kHeaderSize));
+  std::memcpy(start + proto::kHeaderSize, prefix.data(), prefix.size());
+  return ch.send_raw(std::span<const std::byte>(start, proto::kHeaderSize + prefix.size() + got));
 }
 
 Result<void> RootServer::send_read_many(const net::Frame& f, net::FrameChannel& ch) {

@@ -65,6 +65,19 @@
 
 ### Performance
 
+- **Large files read 3x faster, in both directions.** Reading a 1 GiB file through a mounted drive
+  over hvsocket went from **~330 to ~1,000 MiB/s** on a Direction A drive (`\\wsl.localhost`: ~200),
+  and from **~180 to ~600 MB/s** on a Direction B mount. Small reads gain the most: Windows
+  programs reading in 64 KiB pieces went from 294 to 1,027 MiB/s. Two changes:
+  - The agent reads file data straight into the reply frame. The client copies it straight from
+    the frame into the buffer of the program that asked. Before, a 1 MiB read allocated and
+    zero-filled two buffers and copied the data three times along the way.
+  - A file too big for the read cache that is read front to back gets up to eight 1 MiB requests
+    in flight ahead of the reader. Its reads are served from data that has already arrived. Any
+    other read pattern reads directly, and random 64 KiB reads also got faster, from 242 to 165 µs.
+
+  Numbers and method are in `bench/RESULTS.md`. Over plain TCP the transport stays the limit
+  (~75 MiB/s on this machine), so these gains need hvsocket (#131).
 - **The mount lets the kernel cache file pages.** `auto_cache` replaces
   `kernel_cache = 0`, so repeat reads are served from the page cache instead of
   re-entering the daemon for bytes the client already holds in RAM; the pages

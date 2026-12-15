@@ -17,10 +17,12 @@
 
 #include <limits>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace wsld::agent {
 namespace {
@@ -649,6 +652,136 @@ TEST_F(AgentTest, ReadIntoMatchesReadAndServesFromCache) {
   ASSERT_TRUE(few.has_value());
   EXPECT_EQ(*few, 4u);
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(small.data()), 4), "# re");
+}
+
+// #131: a file too big for the read cache is read straight from the reply
+// frame into the caller's buffer, and the agent reads it straight into the
+// frame. Every byte must still land where it belongs, and never past `out`.
+TEST_F(AgentTest, LargeFileReadIntoIsExactAndStaysInsideTheBuffer) {
+  std::string content((9u << 20) + 777u, '\0');
+  for (std::size_t i = 0; i < content.size(); ++i) content[i] = static_cast<char>((i * 31u + 7u) % 251u);
+  write_file(root_ / "big.bin", content);
+  LoopbackServer srv(root_, /*watch=*/false);
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+
+  const auto expect_range = [&](std::uint64_t offset, std::size_t len) {
+    constexpr std::size_t kGuard = 16;
+    std::vector<std::byte> buf(len + kGuard, std::byte{0xEE});
+    auto n = c->read_into("big.bin", offset, std::span<std::byte>(buf).first(len));
+    ASSERT_TRUE(n.has_value()) << to_string(n.error());
+    const std::size_t want = offset >= content.size() ? 0 : std::min(len, content.size() - offset);
+    ASSERT_EQ(*n, want) << "at " << offset;
+    EXPECT_EQ(std::memcmp(buf.data(), content.data() + std::min<std::size_t>(offset, content.size()), want), 0)
+        << "at " << offset;
+    for (std::size_t i = len; i < buf.size(); ++i) ASSERT_EQ(buf[i], std::byte{0xEE}) << "overrun at " << offset;
+  };
+  for (std::uint64_t off = 0; off < content.size(); off += 1u << 20) expect_range(off, 1u << 20);
+  expect_range((5u << 20) - 3u, 64u << 10);  // unaligned
+  expect_range(content.size() - 10u, 4096);  // the tail is short
+  expect_range(content.size() + 5u, 4096);   // past EOF
+  expect_range(0, 1);
+  EXPECT_EQ(c->stats().read_cache_hits, 0u);  // never cached
+}
+
+// #131: a large file read front to back in small pieces is served from chunks
+// requested ahead of the reader. A change to the file in the middle must
+// discard what was read ahead, or the reader would get the old bytes.
+TEST_F(AgentTest, SequentialReadsOfALargeFileAreReadAheadAndSeeChanges) {
+  std::string content((9u << 20) + 4321u, '\0');
+  for (std::size_t i = 0; i < content.size(); ++i) content[i] = static_cast<char>((i * 13u + 1u) % 253u);
+  write_file(root_ / "big.bin", content);
+  LoopbackServer srv(root_, /*watch=*/false);
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+
+  const std::size_t kPiece = 64u << 10;
+  const std::uint64_t kChangeAt = 5u << 20;
+  const std::string patch(100, 'Z');
+  std::vector<std::byte> buf(kPiece);
+  std::uint64_t off = 0;
+  bool changed = false;
+  for (;;) {
+    if (!changed && off == kChangeAt - kPiece) {
+      // Chunks past kChangeAt are already in flight or in hand by now.
+      ASSERT_TRUE(c->write("big.bin", kChangeAt + 10, std::as_bytes(std::span(patch))).has_value());
+      content.replace(kChangeAt + 10, patch.size(), patch);
+      changed = true;
+    }
+    auto n = c->read_into("big.bin", off, buf);
+    ASSERT_TRUE(n.has_value()) << to_string(n.error()) << " at " << off;
+    const std::size_t want = off >= content.size() ? 0 : std::min(kPiece, content.size() - off);
+    ASSERT_EQ(*n, want) << "at " << off;
+    if (want == 0) break;
+    ASSERT_EQ(std::memcmp(buf.data(), content.data() + off, want), 0) << "at " << off;
+    off += want;
+  }
+  EXPECT_EQ(off, content.size());
+  const auto st = c->stats();
+  EXPECT_GT(st.read_ahead_chunks, 8u);
+  EXPECT_GT(st.read_ahead_hits, 100u);  // ~145 pieces; nearly all served from chunks
+}
+
+// A read that times out must not have its late reply written into the
+// caller's buffer: by then the caller has returned and may have freed it.
+TEST(ReadInto, ALateReplyNeverLandsInTheCallersBuffer) {
+  auto ep = net::Endpoint::parse("tcp://127.0.0.1:0");
+  ASSERT_TRUE(ep.has_value());
+  auto listener = net::Listener::bind(*ep);
+  ASSERT_TRUE(listener.has_value());
+  const net::Endpoint where = listener->local();
+
+  std::atomic<bool> caller_gave_up{false};
+  std::atomic<bool> agent_ok{false};
+  std::thread agent([&] {
+    auto s = listener->accept(5s);
+    if (!s) return;
+    net::FrameChannel ch(std::move(*s));
+    auto hello = ch.receive(5s);
+    if (!hello || hello->header.type != proto::MsgType::Hello) return;
+    if (!ch.send_with(proto::MsgType::HelloAck, hello->header.request_id, [](proto::Writer& w) {
+          proto::write_hello(w, proto::Hello{.protocol_version = proto::kVersion,
+                                             .capabilities = 0,
+                                             .agent = "scripted",
+                                             .nonce = {},
+                                             .proof = {}});
+        }))
+      return;
+    auto rd = ch.receive(5s);
+    if (!rd || rd->header.type != proto::MsgType::ReadRequest) return;
+    const std::uint64_t id = rd->header.request_id;
+    for (int i = 0; i < 500 && !caller_gave_up; ++i) std::this_thread::sleep_for(10ms);
+    const std::vector<std::byte> late(4096, std::byte{'X'});
+    if (!ch.send_with(proto::MsgType::ReadResponse, id, [&](proto::Writer& w) {
+          proto::write_read_response(w, proto::ReadResponse{.file_size = late.size(), .data = late});
+        }))
+      return;
+    auto ping = ch.receive(5s);  // answered after the late reply, so the client has seen both
+    if (!ping || ping->header.type != proto::MsgType::Ping) return;
+    if (!ch.send(proto::MsgType::Pong, ping->header.request_id, {})) return;
+    agent_ok = true;
+    (void)ch.receive(5s);
+  });
+
+  auto sock = net::connect(where);
+  ASSERT_TRUE(sock.has_value());
+  RemoteRoot c(std::make_unique<net::FrameChannel>(std::move(*sock)));
+  ASSERT_TRUE(c.connect().has_value());
+  std::vector<std::byte> buf(4096, std::byte{0});
+  auto n = c.read_into("big.bin", 0, buf, 100ms);  // not in the mirror: goes straight to the agent
+  ASSERT_FALSE(n.has_value());
+  EXPECT_EQ(n.error(), Errc::Timeout);
+  std::fill(buf.begin(), buf.end(), std::byte{0x5A});
+  caller_gave_up = true;
+  ASSERT_TRUE(c.ping(5s).has_value());
+  EXPECT_TRUE(std::all_of(buf.begin(), buf.end(), [](std::byte b) { return b == std::byte{0x5A}; }));
+  c.close();
+  agent.join();
+  EXPECT_TRUE(agent_ok.load());
 }
 
 TEST_F(AgentTest, ReadCacheEvictsLeastRecentlyUsed) {

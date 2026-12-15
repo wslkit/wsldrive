@@ -1161,14 +1161,15 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     std::uint64_t total = 0;
     wsld::Errc err{};
+    std::vector<std::byte> buf(chunk);
     for (;;) {
-      auto data = root.read(read_path, total, chunk);
-      if (!data) {
-        err = data.error();
+      auto n = root.read_into(read_path, total, buf);
+      if (!n) {
+        err = n.error();
         break;
       }
-      total += data->size();
-      if (data->size() < chunk) break;
+      total += *n;
+      if (*n < chunk) break;
     }
     const auto dt = std::chrono::steady_clock::now() - t0;
     if (err != wsld::Errc{})

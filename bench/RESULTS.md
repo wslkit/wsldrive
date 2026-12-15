@@ -333,3 +333,56 @@ comparison across the real VM boundary, where per-request latency is higher than
 loopback. Higher latency favours overlapping. Against that, the client's
 batching means the number of concurrent requests at the FUSE hop stays low
 regardless, so it would be surprising to see the answer flip.
+
+## Large files (#131), 2026-12-15 (WSL 3.1.0, kernel 6.18.64)
+
+One 1 GiB file of random bytes, read front to back, over hvsocket. On a Direction A drive (Q:), a
+.NET `FileStream` reads it with the buffer size shown; in WSL, `dd` reads it on a Direction B mount.
+Every Direction B number is the first read after a fresh mount, because after that the page cache
+answers. "Before" is `main` at e2e2b54. Direction A figures are MiB/s; `dd` reports MB/s.
+
+Direction A: Windows reading a WSL ext4 file.
+
+| | 1 MiB reads | 64 KiB reads |
+|---|--:|--:|
+| `\\wsl.localhost` (Plan 9) | 193–211 | 120 |
+| wsldrive before | 303–350 | 293–295 |
+| **wsldrive now** | **903–1,168** | **1,026–1,029** |
+
+Random 64 KiB reads (3,000 per run, fixed seed): **242 → 165 µs** each.
+
+Direction B: WSL reading a Windows NTFS file.
+
+| | `dd bs=1M` | `dd bs=64k` |
+|---|--:|--:|
+| `/mnt/c` (virtiofs) | 851–918 | 413 |
+| wsldrive before | 175–197 | 172–173 |
+| **wsldrive now** | **574–659** | **572–573** |
+
+The client alone, with no file system in front (`wsldrive fetch --read big.bin --chunk KiB`),
+reaches 1,180–1,430 MiB/s with 1 MiB requests, up from 284–355, and 1,359 MiB/s with 64 KiB
+requests. Over loopback TCP in mirrored networking mode it stays at 68–80 MiB/s whatever the
+client does; the transport is the limit there.
+
+Two changes made the difference:
+
+1. **No copies the data did not need.** A 1 MiB read used to allocate and zero two buffers on the
+   agent and copy the data into the frame. The client then copied it from the frame into the
+   request, from there into a vector, and from that into the caller's buffer. Now the agent
+   `fread`s into a frame buffer that each session thread keeps, and the client's reader thread
+   copies the reply straight into the caller's buffer. On its own this took the client from 355 to
+   1,200 MiB/s.
+2. **Read-ahead for sequential readers of uncached files.** When a file over the 8 MiB cache limit
+   is read where the previous read ended, the client sends 1 MiB chunk requests ahead of it: one,
+   then 2, 4 and up to 8 in flight. Its reads are served from the chunks as they arrive, so a
+   64 KiB reader no longer pays a round-trip per read. A read anywhere else drops the chunks and
+   reads directly. A change to the file, seen as a new `(mtime, size)` in the mirror, discards
+   them. At most eight files are read ahead at once, which bounds the memory at 64 MiB.
+
+Direction B still trails virtiofs for 1 MiB reads. FUSE splits them into smaller requests, and each
+one crosses into the daemon; the client side is no longer the limit there.
+
+Reproduce: register hvsocket (`scripts\register-hvsocket.ps1`, elevated, then `wsl --shutdown`),
+find the VM GUID with an elevated `hcsdiag list`, and mount with `--hvsocket --vm-guid <guid>`.
+For the client alone: `wsldrived --root ~/dir --listen vsock://any:5700 --insecure-no-auth` in WSL,
+then `wsldrive fetch --connect hv://{<guid>}:5700 --read big.bin --chunk 64` on Windows.
