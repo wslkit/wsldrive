@@ -46,6 +46,15 @@ using SkipPredicate = std::function<bool(std::string_view rel, bool is_dir)>;
                                           const std::function<void(const SnapshotEntry&)>& on_entry,
                                           const SkipPredicate& skip = {}, bool one_file_system = true);
 
+/// Windows: read the DrvFs-compatible POSIX mode ($LXMOD extended attribute,
+/// see core/lx_metadata.hpp) and report it in place of the mode synthesised
+/// from the read-only attribute. Off by default, like DrvFs's own `metadata`
+/// option, because it costs one extra directory enumeration per directory
+/// scanned. Process-wide: the agent sets it once at start. No effect on Linux,
+/// where the real mode is always reported.
+void set_ntfs_metadata(bool on) noexcept;
+[[nodiscard]] bool ntfs_metadata() noexcept;
+
 /// Converts a filesystem path component to UTF-8 (identity on POSIX).
 [[nodiscard]] std::string filename_utf8(const std::filesystem::path& p);
 

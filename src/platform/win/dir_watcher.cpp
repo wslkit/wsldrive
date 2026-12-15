@@ -30,7 +30,8 @@ constexpr ULONG_PTR kKeyChanges = 1;
 constexpr ULONG_PTR kKeyStop = 2;
 constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES |
                           FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION |
-                          FILE_NOTIFY_CHANGE_SECURITY;
+                          FILE_NOTIFY_CHANGE_SECURITY |
+                          0x00000080;  // FILE_NOTIFY_CHANGE_EA (not in the user-mode SDK): chmod via DrvFs metadata
 
 class Win32Watcher final : public Watcher {
  public:

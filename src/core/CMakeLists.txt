@@ -3,6 +3,7 @@ add_library(wsldrive_core STATIC
   coalescer.cpp
   hash.cpp
   ignore.cpp
+  lx_metadata.cpp
   metadata_tree.cpp
   path.cpp
   protocol.cpp

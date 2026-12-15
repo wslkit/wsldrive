@@ -5,6 +5,8 @@
 #include "core/path.hpp"
 #include "core/version.hpp"
 #ifdef _WIN32
+#include "core/lx_metadata.hpp"
+#include "platform/win/ntfs_ea.hpp"
 #include "platform/win/wide.hpp"
 #endif
 
@@ -34,6 +36,9 @@ namespace {
 }  // namespace
 
 RootServer::RootServer(Options opts) : opts_(std::move(opts)), coalescer_(opts_.coalescer) {
+  // Scans and single-path refreshes read the flag process-wide; one RootServer
+  // per process is the only configuration the agent runs.
+  set_ntfs_metadata(opts_.ntfs_metadata);
   // Load .wsldriveignore from the served root, if present.
   std::error_code ec;
   const fs::path ignore_file = opts_.root / ".wsldriveignore";
@@ -425,6 +430,7 @@ Result<void> RootServer::handle(const net::Frame& f, net::FrameChannel& ch, bool
     case proto::MsgType::RmdirRequest:
     case proto::MsgType::RenameRequest:
     case proto::MsgType::TruncateRequest:
+    case proto::MsgType::ChmodRequest:
       return handle_mutation(f, ch);
     default: return send_error(f.header.request_id, Errc::ProtocolError, "unexpected message type", ch);
   }
@@ -632,6 +638,12 @@ Result<void> RootServer::handle_mutation(const net::Frame& f, net::FrameChannel&
         if (fp == nullptr) return reject(Errc::IoError, q->path);
         std::fclose(fp);
       }
+#ifdef _WIN32
+      // A mode the synthesised one would not reproduce has to be stored, or the
+      // file reads back 0644 the moment it is rescanned.
+      if (opts_.ntfs_metadata && (q->mode & 07777u) != 0644u)
+        (void)platform::win::write_u32_ea(*full, "$LXMOD", lx::mode_value(NodeKind::File, q->mode));
+#endif
       auto attr = read_attributes(*full);
       if (!attr) return reject(attr.error(), q->path);
       return ch.send_with(proto::MsgType::CreateResponse, id, [&](proto::Writer& w) {
@@ -681,6 +693,49 @@ Result<void> RootServer::handle_mutation(const net::Frame& f, net::FrameChannel&
       }
       return send_ok();
     }
+    case proto::MsgType::ChmodRequest: {
+      auto q = proto::read_chmod_request(r);
+      if (!q) return fail(q.error());
+      auto full = resolve(q->path);
+      if (!full) return reject(full.error(), q->path);
+      std::error_code ec;
+      const fs::file_status st = fs::symlink_status(*full, ec);
+      if (ec) return reject(map_fs_error(ec), q->path);
+      if (!fs::exists(st)) return reject(Errc::NotFound, q->path);
+      // Whether the bits will read back. The client mirrors the new mode only
+      // then: reporting a mode the next scan forgets would tell git's
+      // core.filemode probe that modes stick, and every file would then show as
+      // mode-changed after a remount.
+      bool stored = false;
+#ifdef _WIN32
+      // Without --metadata there is nowhere to keep the bits; the request is
+      // still acknowledged, because tools that chmod as a matter of course (git
+      // probing core.filemode, installers) treat a refusal as fatal.
+      if (opts_.ntfs_metadata) {
+        const NodeKind kind = fs::is_directory(st) ? NodeKind::Directory
+                              : fs::is_symlink(st) ? NodeKind::Symlink
+                                                   : NodeKind::File;
+        auto w = platform::win::write_u32_ea(*full, "$LXMOD", lx::mode_value(kind, q->mode));
+        if (!w && w.error() != Errc::Unsupported)  // FAT/exFAT: no EAs, same as no --metadata
+          return reject(w.error(), q->path);
+        stored = w.has_value();
+      }
+#else
+      // Linux has no symlink permissions; chmod(2) on one changes its target.
+      if (!fs::is_symlink(st)) {
+        fs::permissions(*full, static_cast<fs::perms>(q->mode & 07777u), fs::perm_options::replace, ec);
+        if (ec) {
+          log_io_failure("chmod", q->path, ec);
+          return reject(map_fs_error(ec), q->path);
+        }
+        stored = true;
+      }
+#endif
+      return ch.send_with(proto::MsgType::Ok, id, [&](proto::Writer& w) {
+        ack(w);
+        w.u8(stored ? 1 : 0);
+      });
+    }
     case proto::MsgType::MkdirRequest: {
       auto q = proto::read_mkdir_request(r);
       if (!q) return fail(q.error());
@@ -688,6 +743,10 @@ Result<void> RootServer::handle_mutation(const net::Frame& f, net::FrameChannel&
       if (!full) return reject(full.error(), q->path);
       std::error_code ec;
       if (!fs::create_directory(*full, ec) || ec) return reject(ec ? map_fs_error(ec) : Errc::AlreadyExists, q->path);
+#ifdef _WIN32
+      if (opts_.ntfs_metadata && (q->mode & 07777u) != 0755u)
+        (void)platform::win::write_u32_ea(*full, "$LXMOD", lx::mode_value(NodeKind::Directory, q->mode));
+#endif
       return send_ok();
     }
     case proto::MsgType::UnlinkRequest: {

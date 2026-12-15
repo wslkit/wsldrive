@@ -33,6 +33,10 @@ class RootServer {
     // /proc and /sys, and foreign mounts like /mnt/c) are reported but not
     // descended into. Turn off only to deliberately serve across mounts.
     bool one_file_system = true;
+    // Windows: keep POSIX permission bits in the DrvFs-compatible $LXMOD
+    // attribute (read in scans, written by chmod and by create/mkdir with a
+    // non-default mode). See agent::set_ntfs_metadata. Ignored on Linux.
+    bool ntfs_metadata = false;
     // Shared secret a peer must present in its Hello. Empty disables the check
     // (only when the operator passes --insecure-no-auth).
     std::string token;

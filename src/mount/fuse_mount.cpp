@@ -161,6 +161,25 @@ std::string to_rel(const char* path) {
 #endif
 }
 
+// Permission bits to report. Linux (Direction B) shows what the far side
+// reports - the real mode from a Linux agent, the DrvFs $LXMOD one from a
+// Windows agent run with --metadata, otherwise the one synthesised from the
+// read-only attribute - so `chmod +x` and ssh key modes survive (#125). The
+// owner always gets write on a directory and read on everything: a mode the
+// mounting user cannot traverse would lock them out of their own files on a
+// volume whose real access control is the Windows ACL. Windows (Direction A)
+// keeps fixed bits; WinFsp turns modes into ACLs, and Linux modes are not
+// Windows access rules.
+std::uint32_t perm_bits([[maybe_unused]] const Attributes& a, std::uint32_t fallback) {
+#ifdef _WIN32
+  return fallback;
+#else
+  if (a.mode == 0) return fallback;  // never reported (created locally, pre-scan)
+  const std::uint32_t owner_floor = a.kind == NodeKind::Directory ? 0700u : 0400u;
+  return (a.mode & 07777u) | owner_floor;
+#endif
+}
+
 void fill_stat(const MetadataTree::Node& n, StatT* st) {
   std::memset(st, 0, sizeof(*st));
 #ifndef _WIN32
@@ -172,14 +191,14 @@ void fill_stat(const MetadataTree::Node& n, StatT* st) {
   st->st_gid = ::getgid();
 #endif
   if (n.attr.kind == NodeKind::Directory) {
-    st->st_mode = static_cast<ModeT>(S_IFDIR | 0755);
+    st->st_mode = static_cast<ModeT>(S_IFDIR | perm_bits(n.attr, 0755));
     st->st_nlink = 2;
   } else if (n.attr.kind == NodeKind::Symlink) {
     st->st_mode = static_cast<ModeT>(S_IFLNK | 0777);
     st->st_nlink = 1;
     st->st_size = static_cast<OffT>(n.attr.size);
   } else {
-    st->st_mode = static_cast<ModeT>(S_IFREG | 0644);
+    st->st_mode = static_cast<ModeT>(S_IFREG | perm_bits(n.attr, 0644));
     st->st_nlink = 1;
     st->st_size = static_cast<OffT>(n.attr.size);
   }
@@ -471,17 +490,27 @@ int op_statfs(const char*, StatvfsT* st) {
 
 int op_fsync(const char*, int, struct fuse_file_info* fi) { return flush_handle(handle_of(fi)); }
 
-// Accepted but not carried across the boundary: the served tree may live on a
-// filesystem with no POSIX mode or ns timestamps (NTFS, via the Windows agent),
-// and the protocol has no message for either. Returning ENOSYS instead is worse
-// than accepting: git probes `core.filemode` by chmod-ing .git/config.lock and
-// aborts the whole clone if that fails, so a repo could not live on the mount at
-// all. The mirror keeps reporting the attributes the agent reports.
-int op_chmod(const char* path, ModeT, struct fuse_file_info*) {
+// chmod is carried across (ChmodRequest): a Linux agent applies it, a Windows
+// agent keeps it in the DrvFs $LXMOD attribute with --metadata and otherwise
+// acknowledges it without storing it. It must not fail either way: git probes
+// `core.filemode` by chmod-ing .git/config.lock and aborts the whole clone if
+// that fails. utimens stays accepted-not-carried: the protocol has no message
+// for it, and the mirror keeps reporting the mtime the agent reports.
+int op_chmod(const char* path, ModeT mode, struct fuse_file_info*) {
   const std::string rel = to_rel(path);
+#ifdef _WIN32
+  // Direction A: Windows has no use for POSIX bits and calls this from ACL
+  // edits; forwarding those would rewrite real Linux permissions from Windows
+  // security descriptors. Accept and keep the Linux side's own mode.
+  (void)mode;
   return ctx()->root->with_tree([&](const MetadataTree& t) {
     return t.lookup(rel, LookupMode::CaseInsensitive) ? 0 : -ENOENT;
   });
+#else
+  if (rel.empty()) return 0;  // the mount root's mode is the mountpoint's
+  auto r = ctx()->root->chmod(rel, static_cast<std::uint32_t>(mode) & 07777u);
+  return r ? 0 : err_to_errno(r.error());
+#endif
 }
 
 int op_utimens(const char* path, const TimespecT[2], struct fuse_file_info*) {

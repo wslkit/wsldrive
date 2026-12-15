@@ -364,6 +364,7 @@ TEST(Fuzz, DecodersAreBounded) {
     run([](Reader& r) { return read_create_request(r); });
     run([](Reader& r) { return read_rename_request(r); });
     run([](Reader& r) { return read_truncate_request(r); });
+    run([](Reader& r) { return read_chmod_request(r); });
     run([](Reader& r) { return read_error(r); });
   }
 }
@@ -424,5 +425,26 @@ TEST(Frame, WriteFrameFillsHeader) {
   EXPECT_EQ(buf.size(), 2 * kHeaderSize + h1->payload_len);
 }
 
+
+TEST(Messages, ChmodRoundTripAndRange) {
+  std::vector<std::byte> buf;
+  Writer w(buf);
+  write_chmod_request(w, ChmodRequest{.path = "bin/run.sh", .mode = 04755});
+  Reader r(buf);
+  auto q = read_chmod_request(r);
+  ASSERT_TRUE(q.has_value());
+  EXPECT_EQ(q->path, "bin/run.sh");
+  EXPECT_EQ(q->mode, 04755u);
+  EXPECT_TRUE(r.empty());
+
+  // Only permission bits travel: a value with file-type bits is not one the
+  // client sends, so the decoder refuses it.
+  std::vector<std::byte> bad;
+  Writer bw(bad);
+  bw.varint(0100755);
+  bw.string("x");
+  Reader br(bad);
+  EXPECT_EQ(read_chmod_request(br).error(), Errc::Corrupt);
+}
 }  // namespace
 }  // namespace wsld::proto

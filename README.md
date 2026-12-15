@@ -181,7 +181,7 @@ explicit flag always wins over the probe.
 |---|---|
 | case-sensitive names | case-preserving; case-colliding siblings flagged, the shadowed one hidden |
 | symlinks | readable (`readlink`, following); relative targets resolve on the mount, absolute ones name the serving side; creating links is not supported |
-| mode bits | fixed `0644` files / `0755` directories on the mount; the read-only flag is not propagated in either direction, and `chmod` is accepted but not persisted (so `git` and build tools work) — no ACL emulation |
+| mode bits | Direction A (drive letter): fixed `0644` files / `0755` directories, and `chmod` from Windows is accepted but not forwarded, so ACL edits never rewrite Linux permissions. Direction B (inside WSL): `chmod` reaches the Windows agent. With `wsldrive mount … --metadata` it is stored in the `$LXMOD` extended attribute, the format `/mnt/c` uses with `-o metadata`, so `chmod +x` and `chmod 600 ~/.ssh/id_*` survive a remount and both mounts see the same modes. Without `--metadata` the mount reports a mode derived from the read-only attribute and accepts `chmod` without changing it, so `git` probes `core.filemode` correctly. Owner and group are always the mounting user. No ACL emulation. |
 | ns mtime | truncated to 100 ns |
 | hard links | reported as independent files (`st_nlink` not preserved) — known limitation |
 | names illegal on Windows (`: ? * < > \| "`, control chars, trailing dot/space) | mapped to U+F0xx (WSL/Cygwin convention), round-tripping |

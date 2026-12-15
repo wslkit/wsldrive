@@ -5,6 +5,7 @@ add_executable(core_tests
   flat_map_test.cpp
   hash_test.cpp
   ignore_test.cpp
+  lx_metadata_test.cpp
   metadata_tree_test.cpp
   path_test.cpp
   protocol_test.cpp

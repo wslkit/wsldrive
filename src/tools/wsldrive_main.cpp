@@ -146,6 +146,7 @@ void usage() {
 #endif
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
       "  wsldrive mount <dir> --win-root <winpath> --win-agent <wsldrived.exe> [--hvsocket [--vm-guid G]]\n"
+      "     add --metadata                                    (keep chmod on NTFS, DrvFs-compatible)\n"
       "                                                       (Direction B: serve a Windows path into WSL)\n"
 #endif
 #ifdef WSLDRIVE_HAVE_WINFSP
@@ -422,6 +423,7 @@ int main(int argc, char** argv) {
     bool hvsocket = false;
     bool prefetch = true;
     bool notify_changes = true;
+    bool ntfs_metadata = false;
     std::string vm_guid;
     for (int i = 3; i < argc; ++i) {
       const std::string_view a = argv[i];
@@ -442,6 +444,8 @@ int main(int argc, char** argv) {
         writeback = true;
       else if (a == "--no-prefetch")
         prefetch = false;
+      else if (a == "--metadata")
+        ntfs_metadata = true;
       else if (a == "--no-inotify" || a == "--no-notify")
         notify_changes = false;
       else if (a == "--distro") {
@@ -538,6 +542,7 @@ int main(int argc, char** argv) {
     (void)win_root;
     (void)win_agent;
     (void)have_distro;
+    (void)ntfs_metadata;  // used by the Direction B launch below (Linux builds with mount support)
 
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
     // Direction B: this WSL client listens and auto-launches the Windows agent
@@ -595,7 +600,11 @@ int main(int argc, char** argv) {
       // AF_HYPERV connect would block if it were started before we were listening).
       if (!win_agent_connect.empty()) {
         if (auto r = win_proc.start(
-                {.exe = win_agent, .win_root = win_root, .connect = win_agent_connect, .token = auth_token});
+                {.exe = win_agent,
+                 .win_root = win_root,
+                 .connect = win_agent_connect,
+                 .token = auth_token,
+                 .metadata = ntfs_metadata});
             !r) {
           std::fprintf(stderr, "wsldrive: failed to launch Windows agent '%s'\n", win_agent.c_str());
           return 1;
