@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace wsld::agent {
 namespace {
@@ -1742,6 +1743,87 @@ TEST_F(AgentTest, ChmodIsAcknowledgedButNotStoredWithoutMetadata) {
   EXPECT_EQ(fresh->with_tree([](const MetadataTree& t) { return t.node(*t.lookup("README.md")).attr.mode; }), 0644u);
 }
 #endif
+
+// #139: what the agent's watcher sends back about this client's own mutation
+// must neither undo it nor be reported as somebody else's change. A scripted
+// agent puts the batches on the wire exactly where a busy real one can: one
+// resolved before the mkdir but sent ahead of its acknowledgement, then the
+// echo, then a genuine remote change. Only the last may reach the hooks - the
+// inotify bridge acts on them, and replaying the mount's own mkdir or rename
+// tore the working directory out from under git and moved its open
+// index.lock onto index.
+TEST(MutationEchoes, OwnChangesAreNeitherUndoneNorReportedBack) {
+  auto ep = net::Endpoint::parse("tcp://127.0.0.1:0");
+  ASSERT_TRUE(ep.has_value());
+  auto listener = net::Listener::bind(*ep);
+  ASSERT_TRUE(listener.has_value());
+  const net::Endpoint where = listener->local();
+
+  const auto batch = [](std::uint64_t gen, std::string path, NodeKind kind) {
+    proto::InvalidationBatch b;
+    b.generation = gen;
+    b.ops.push_back(proto::InvalidationOp{InvalidationKind::Upsert, std::move(path),
+                                          Attributes{.size = 0, .mtime_ns = 1, .mode = 0755, .kind = kind},
+                                          ChangeKind::Created, 0});
+    return b;
+  };
+  std::atomic<bool> agent_ok{false};
+  std::thread agent([&] {
+    auto s = listener->accept(5s);
+    if (!s) return;
+    net::FrameChannel ch(std::move(*s));
+    auto hello = ch.receive(5s);
+    if (!hello || hello->header.type != proto::MsgType::Hello) return;
+    if (!ch.send_with(proto::MsgType::HelloAck, hello->header.request_id, [](proto::Writer& w) {
+          proto::write_hello(w, proto::Hello{.protocol_version = proto::kVersion,
+                                             .capabilities = 0,
+                                             .agent = "scripted",
+                                             .nonce = {},
+                                             .proof = {}});
+        }))
+      return;
+    auto mk = ch.receive(5s);
+    if (!mk || mk->header.type != proto::MsgType::MkdirRequest) return;
+    const std::uint64_t id = mk->header.request_id;
+    const auto send_batch = [&](const proto::InvalidationBatch& b) {
+      return ch.send_with(proto::MsgType::Invalidation, 0, [&](proto::Writer& w) { proto::write_invalidation(w, b); })
+          .has_value();
+    };
+    // Resolved before the mkdir landed, sent before its ack: it would say "d"
+    // was just created by someone else.
+    if (!send_batch(batch(1, "d", NodeKind::Directory))) return;
+    if (!ch.send_with(proto::MsgType::Ok, id, [](proto::Writer& w) { proto::write_mutation_ack(w, {.generation = 1}); }))
+      return;
+    if (!send_batch(batch(2, "d", NodeKind::Directory))) return;  // the echo
+    if (!send_batch(batch(3, "d/f", NodeKind::File))) return;     // somebody else
+    agent_ok = true;
+    (void)ch.receive(5s);  // hold the session until the client goes
+  });
+
+  auto sock = net::connect(where);
+  ASSERT_TRUE(sock.has_value());
+  RemoteRoot c(std::make_unique<net::FrameChannel>(std::move(*sock)));
+  std::mutex mu;
+  std::vector<std::pair<ChangeKind, std::string>> reported;
+  c.set_invalidated_paths_hook([&](std::span<const RemoteRoot::AppliedChange> changes) {
+    std::lock_guard lock(mu);
+    for (const auto& ch : changes) reported.emplace_back(ch.change, ch.path);
+  });
+  ASSERT_TRUE(c.connect().has_value());
+  ASSERT_TRUE(c.mkdir("d", 0755).has_value());
+  for (int i = 0; i < 500 && !c.with_tree([](const MetadataTree& t) { return t.lookup("d/f").has_value(); }); ++i)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(c.with_tree([](const MetadataTree& t) { return t.lookup("d").has_value(); }));
+  EXPECT_TRUE(c.with_tree([](const MetadataTree& t) { return t.lookup("d/f").has_value(); }));
+  {
+    std::lock_guard lock(mu);
+    const std::vector<std::pair<ChangeKind, std::string>> want{{ChangeKind::Created, "d/f"}};
+    EXPECT_EQ(reported, want);
+  }
+  c.close();
+  agent.join();
+  EXPECT_TRUE(agent_ok.load());
+}
 
 // #128: a dropped connection is a pause, not the end of the mount.
 TEST_F(AgentTest, ReconnectsAndRefreshesAfterTheAgentGoesAway) {
