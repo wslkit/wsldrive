@@ -29,7 +29,8 @@ std::string first_guid(std::string_view s) {
 }  // namespace
 
 std::string build_win_agent_command(const WinAgentSpec& spec) {
-  return spec.exe + " --root " + spec.win_root + " --connect " + spec.connect + " --exit-when-idle";
+  return spec.exe + " --root " + spec.win_root + " --connect " + spec.connect + " --exit-when-idle" +
+         (spec.metadata ? " --metadata" : "");
 }
 
 std::string discover_wsl_vm_guid() {
@@ -74,6 +75,9 @@ Result<void> WinAgent::start(const WinAgentSpec& spec) {
       }
       ::setenv("WSLENV", wslenv.c_str(), 1);
     }
+    if (spec.metadata)
+      ::execl(spec.exe.c_str(), spec.exe.c_str(), "--root", spec.win_root.c_str(), "--connect", spec.connect.c_str(),
+              "--exit-when-idle", "--metadata", static_cast<char*>(nullptr));
     ::execl(spec.exe.c_str(), spec.exe.c_str(), "--root", spec.win_root.c_str(), "--connect", spec.connect.c_str(),
             "--exit-when-idle", static_cast<char*>(nullptr));
     _exit(127);

@@ -165,6 +165,10 @@ class RemoteRoot {
                                             std::chrono::milliseconds timeout = std::chrono::seconds(30));
   [[nodiscard]] Result<void> truncate(std::string_view path, std::uint64_t size,
                                       std::chrono::milliseconds timeout = std::chrono::seconds(30));
+  /// Sets the permission bits (07777). The far side keeps them where it can
+  /// (see proto::MsgType::ChmodRequest); the mirror takes them only if it did.
+  [[nodiscard]] Result<void> chmod(std::string_view path, std::uint32_t mode,
+                                   std::chrono::milliseconds timeout = std::chrono::seconds(30));
   [[nodiscard]] Result<void> mkdir(std::string_view path, std::uint32_t mode = 0755,
                                    std::chrono::milliseconds timeout = std::chrono::seconds(30));
   [[nodiscard]] Result<void> unlink(std::string_view path,

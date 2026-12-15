@@ -21,11 +21,21 @@
   `\\wsl.localhost` never does ([microsoft/WSL#7674](https://github.com/microsoft/WSL/issues/7674)).
   Create, modify, delete and directory changes each raise the matching action; a rename arrives as
   a removal and an addition. On by default; `wsldrive mount --no-notify` turns it off (#124).
+- **`chmod` sticks on Windows files mounted inside WSL.** With `wsldrive mount … --metadata` (agent:
+  `wsldrived --metadata`), a Direction B mount stores permission bits in the NTFS `$LXMOD` extended
+  attribute, the format `/mnt/c` uses with `-o metadata`. `chmod +x build.sh` and
+  `chmod 600 ~/.ssh/id_ed25519` survive a remount, and both mounts see the same modes
+  ([microsoft/WSL#81](https://github.com/microsoft/WSL/issues/81)). Off by default, as in DrvFs,
+  because the scan then makes one extra directory enumeration per directory to find the files that
+  carry attributes; only those are opened. Without `--metadata`, `chmod` is still accepted and the
+  mode does not change, so git's `core.filemode` probe concludes correctly that modes do not stick.
+  A Linux agent applies `chmod` for real (#125).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
 
 ### Changed
 
-- The wire protocol is at version 4. Every invalidation op carries what the watcher actually saw
+- The wire protocol is at version 5. A new `ChmodRequest` carries `chmod` across, and every
+  invalidation op carries what the watcher actually saw
   (created, modified, removed, or one half of a move) alongside what the mirror should do about it,
   plus a cookie pairing the two halves of a rename. A peer that ignores both fields stays correct.
   The agent and the client must be the same version, as before.

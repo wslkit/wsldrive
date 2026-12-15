@@ -1,11 +1,17 @@
 #include "agent/scanner.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <system_error>
 #include <utility>
+#ifdef _WIN32
+#include <unordered_set>
+#endif
 
 #ifdef _WIN32
+#include "core/lx_metadata.hpp"
+#include "platform/win/ntfs_ea.hpp"
 #include "platform/win/wide.hpp"
 
 #include <windows.h>
@@ -32,7 +38,12 @@ std::int64_t to_unix_ns(fs::file_time_type t) noexcept {
   return duration_cast<nanoseconds>(sys.time_since_epoch()).count();
 }
 
-Attributes attributes_from(const fs::directory_entry& e, std::error_code& ec) noexcept {
+std::atomic<bool> g_ntfs_metadata{false};
+
+// `has_eas`: whether the entry is known to carry extended attributes (from
+// the directory pass in scan_tree), or nullopt when nobody looked.
+Attributes attributes_from(const fs::directory_entry& e, std::error_code& ec,
+                           std::optional<bool> has_eas = std::nullopt) noexcept {
   Attributes a;
   const fs::file_status st = e.symlink_status(ec);
   if (ec) return a;
@@ -78,13 +89,23 @@ Attributes attributes_from(const fs::directory_entry& e, std::error_code& ec) no
   // NTFS has no mode bits: synthesise POSIX-ish ones from the read-only attribute.
   const bool readonly = (st.permissions() & fs::perms::owner_write) == fs::perms::none;
   a.mode = a.kind == NodeKind::Directory ? (readonly ? 0555u : 0755u) : (readonly ? 0444u : 0644u);
+  // With DrvFs-compatible metadata on, a stored $LXMOD wins, exactly as on
+  // /mnt/c mounted with `-o metadata`.
+  if (g_ntfs_metadata.load(std::memory_order_relaxed) && has_eas.value_or(true)) {
+    if (const auto v = platform::win::read_u32_ea(e.path(), "$LXMOD"))
+      if (const auto perm = lx::perm_from(*v, a.kind)) a.mode = *perm;
+  }
 #else
+  (void)has_eas;
   a.mode = static_cast<std::uint32_t>(st.permissions()) & 07777u;
 #endif
   return a;
 }
 
 }  // namespace
+
+void set_ntfs_metadata(bool on) noexcept { g_ntfs_metadata.store(on); }
+bool ntfs_metadata() noexcept { return g_ntfs_metadata.load(); }
 
 std::string filename_utf8(const fs::path& p) {
 #ifdef _WIN32
@@ -164,8 +185,20 @@ Result<ScanStats> scan_tree(const fs::path& root, const std::function<void(const
       ec.clear();
       continue;
     }
+#ifdef _WIN32
+    // One extra pass over the directory names which entries carry EAs at all,
+    // so only those get opened; on most trees that is none of them.
+    std::unordered_set<std::wstring> with_eas;
+    const bool metadata = g_ntfs_metadata.load(std::memory_order_relaxed);
+    if (metadata) with_eas = platform::win::entries_with_eas(dir.path);
+#endif
     for (const fs::directory_entry& e : it) {
+#ifdef _WIN32
+      Attributes a = attributes_from(
+          e, ec, metadata ? std::optional<bool>(with_eas.contains(e.path().filename().native())) : std::nullopt);
+#else
       Attributes a = attributes_from(e, ec);
+#endif
       if (ec) {
         ++stats.skipped;
         ec.clear();

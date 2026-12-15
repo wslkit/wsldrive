@@ -443,6 +443,23 @@ Result<PathRequest> read_path_request(Reader& r) noexcept {
   return PathRequest{*path};
 }
 
+void write_chmod_request(Writer& w, const ChmodRequest& q) {
+  w.varint(q.mode);
+  w.string(q.path);
+}
+
+Result<ChmodRequest> read_chmod_request(Reader& r) noexcept {
+  ChmodRequest q;
+  auto mode = r.varint();
+  if (!mode) return fail(mode.error());
+  if (*mode > 07777) return fail(Errc::Corrupt);
+  q.mode = static_cast<std::uint32_t>(*mode);
+  auto path = r.string();
+  if (!path) return fail(path.error());
+  q.path = *path;
+  return q;
+}
+
 void write_truncate_request(Writer& w, const TruncateRequest& q) {
   w.u64(q.size);
   w.string(q.path);

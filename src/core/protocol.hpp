@@ -24,7 +24,8 @@ namespace wsld::proto {
 inline constexpr std::uint32_t kMagic = 0x444C5357;  // "WSLD" when read as little-endian bytes
 // 3: mutual handshake (nonces + proofs, no token on the wire)
 // 4: invalidation ops carry the change kind and a rename-pairing cookie
-inline constexpr std::uint16_t kVersion = 4;
+// 5: ChmodRequest
+inline constexpr std::uint16_t kVersion = 5;
 inline constexpr std::size_t kHeaderSize = 24;
 inline constexpr std::uint32_t kMaxPayload = 64u << 20;  // 64 MiB per frame
 
@@ -75,6 +76,11 @@ enum class MsgType : std::uint16_t {
   // Third leg of the mutual handshake: the client's proof, sent only after it
   // has checked the server's. Payload is a Hello (agent and nonce empty).
   Auth = 25,
+  // Set a node's permission bits. Persisted where the far side can hold them
+  // (Linux: chmod(2); Windows with --metadata: the DrvFs $LXMOD attribute), and
+  // acknowledged with Ok either way: a MutationAck followed by a u8, 1 when
+  // the bits were stored and will read back. Payload is a ChmodRequest.
+  ChmodRequest = 26,
 };
 
 struct FrameHeader {
@@ -219,6 +225,10 @@ struct MkdirRequest {
 struct PathRequest {  // UnlinkRequest / RmdirRequest
   std::string_view path;
 };
+struct ChmodRequest {
+  std::string_view path;
+  std::uint32_t mode = 0;  // permission bits (07777)
+};
 struct TruncateRequest {
   std::string_view path;
   std::uint64_t size = 0;
@@ -306,6 +316,8 @@ void write_mkdir_request(Writer& w, const MkdirRequest& q);
 void write_path_request(Writer& w, const PathRequest& q);
 [[nodiscard]] Result<PathRequest> read_path_request(Reader& r) noexcept;
 
+void write_chmod_request(Writer& w, const ChmodRequest& q);
+[[nodiscard]] Result<ChmodRequest> read_chmod_request(Reader& r) noexcept;
 void write_truncate_request(Writer& w, const TruncateRequest& q);
 [[nodiscard]] Result<TruncateRequest> read_truncate_request(Reader& r) noexcept;
 

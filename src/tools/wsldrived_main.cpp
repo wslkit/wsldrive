@@ -23,11 +23,13 @@ void usage() {
   std::fprintf(stderr, "wsldrived %s\n", std::string(wsld::kVersionString).c_str());
   std::fputs(
       "usage: wsldrived --root <dir> (--listen <endpoint> | --connect <endpoint>) [--no-watch] [--exit-when-idle]\n"
-      "                 [--cross-filesystems]\n"
+      "                 [--cross-filesystems] [--metadata]\n"
       "  endpoints: tcp://host:port | vsock://cid:port | hv://port\n"
       "  --exit-when-idle:    serve a single client session then exit (used by auto-launch)\n"
       "  --cross-filesystems: also descend into mount points below --root. Off by default, so\n"
       "                       serving / skips /proc, /sys, /dev, /run and foreign mounts like /mnt/c.\n"
+      "  --metadata:          Windows: keep POSIX permission bits in the DrvFs-compatible $LXMOD\n"
+      "                       attribute, so chmod persists (same format as /mnt/c -o metadata)\n"
       "  --version:           print the version and exit.\n",
       stderr);
 }
@@ -48,6 +50,7 @@ int main(int argc, char** argv) {
   bool exit_when_idle = false;
   bool one_file_system = true;
   bool insecure_no_auth = false;
+  bool ntfs_metadata = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view a = argv[i];
     auto next = [&](std::string& out) {
@@ -71,6 +74,8 @@ int main(int argc, char** argv) {
       exit_when_idle = true;
     } else if (a == "--cross-filesystems") {
       one_file_system = false;
+    } else if (a == "--metadata") {
+      ntfs_metadata = true;
     } else if (a == "--insecure-no-auth") {
       insecure_no_auth = true;
     } else {
@@ -96,7 +101,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   wsld::agent::RootServer server(
-      {.root = root, .watch = watch, .one_file_system = one_file_system, .token = token});
+      {.root = root, .watch = watch, .one_file_system = one_file_system, .ntfs_metadata = ntfs_metadata, .token = token});
   if (auto r = server.start(); !r) {
     std::fprintf(stderr, "wsldrived: cannot start: %s\n", wsld::to_string(r.error()));
     return 1;

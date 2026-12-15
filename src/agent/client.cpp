@@ -740,6 +740,33 @@ Result<void> RemoteRoot::truncate(std::string_view path, std::uint64_t size, std
   return {};
 }
 
+Result<void> RemoteRoot::chmod(std::string_view path, std::uint32_t mode, std::chrono::milliseconds timeout) {
+  std::vector<std::byte> pl;
+  proto::Writer w(pl);
+  proto::write_chmod_request(w, proto::ChmodRequest{.path = path, .mode = mode & 07777u});
+  auto p = request(proto::MsgType::ChmodRequest, pl, timeout);
+  if (!p) return fail(p.error());
+  if ((*p)->type != proto::MsgType::Ok) return fail(Errc::ProtocolError);
+  proto::Reader r((*p)->payload);
+  auto gen = take_ack(r);
+  if (!gen) return fail(gen.error());
+  auto stored = r.u8();
+  if (!stored) return fail(stored.error());
+  // Mirror the mode only when the far side kept it. A mode that the next scan
+  // forgets would tell a probe (git's core.filemode) that modes stick, when on
+  // this volume they do not. Content is untouched, so cached bytes stay valid.
+  if (*stored != 0) {
+    std::unique_lock lock(tree_mu_);
+    if (const auto id = tree_.lookup(path, this->mode())) {
+      Attributes a = tree_.node(*id).attr;
+      a.mode = mode & 07777u;
+      (void)tree_.set_attributes(*id, a);
+    }
+  }
+  note_mutation(path, *gen);
+  return {};
+}
+
 Result<void> RemoteRoot::mkdir(std::string_view path, std::uint32_t mode, std::chrono::milliseconds timeout) {
   std::vector<std::byte> pl;
   proto::Writer w(pl);

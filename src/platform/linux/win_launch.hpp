@@ -15,6 +15,8 @@ struct WinAgentSpec {
   std::string connect;  // endpoint the agent connects to (this client's listener)
   // Per-mount shared secret, passed via the environment rather than argv.
   std::string token;
+  // Pass --metadata: keep chmod in the DrvFs-compatible $LXMOD attribute.
+  bool metadata = false;
 };
 
 /// Builds the argv (space-joined, for logging/tests) used to launch the agent.

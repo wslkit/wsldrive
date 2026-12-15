@@ -126,11 +126,12 @@ class LoopbackServer {
  public:
   explicit LoopbackServer(fs::path root, bool watch, std::size_t chunk_bytes = (4u << 20), std::string token = {},
                           std::chrono::milliseconds handshake_timeout = 10s, std::size_t max_expanded = 100000,
-                          std::chrono::milliseconds broadcast_timeout = 5s)
+                          std::chrono::milliseconds broadcast_timeout = 5s, bool ntfs_metadata = false)
       : server_({.root = std::move(root),
                  .watch = watch,
                  .coalescer = {},
                  .snapshot_chunk_bytes = chunk_bytes,
+                 .ntfs_metadata = ntfs_metadata,
                  .token = std::move(token),
                  .handshake_timeout = handshake_timeout,
                  .broadcast_timeout = broadcast_timeout,
@@ -1685,5 +1686,61 @@ TEST(Win32Watcher, ReportsEventsAndStopsCleanly) {
 }
 #endif
 
+
+TEST_F(AgentTest, ChmodPersistsAcrossAFreshSnapshot) {
+  // #125: the mode set through the mount must be what the next scan reports -
+  // a real chmod(2) from a Linux agent, the DrvFs $LXMOD attribute from a
+  // Windows one run with --metadata.
+  LoopbackServer srv(root_, /*watch=*/false, 4u << 20, {}, 10s, 100000, 5s, /*ntfs_metadata=*/true);
+  const auto mode_of = [](RemoteRoot& r, std::string_view p) {
+    return r.with_tree([&](const MetadataTree& t) -> std::uint32_t {
+      const auto id = t.lookup(p);
+      return id ? t.node(*id).attr.mode & 07777u : 0xFFFFFFFFu;
+    });
+  };
+  {
+    auto c = connect_client(srv.endpoint());
+    ASSERT_NE(c, nullptr);
+    ASSERT_TRUE(c->connect().has_value());
+    ASSERT_TRUE(c->fetch_snapshot().has_value());
+    ASSERT_TRUE(c->chmod("README.md", 0755).has_value());
+    EXPECT_EQ(mode_of(*c, "README.md"), 0755u) << "the mirror takes the new mode at once";
+    EXPECT_FALSE(c->chmod("no-such-file", 0644).has_value());
+  }
+  {
+    auto c = connect_client(srv.endpoint());
+    ASSERT_NE(c, nullptr);
+    ASSERT_TRUE(c->connect().has_value());
+    ASSERT_TRUE(c->fetch_snapshot().has_value());
+    EXPECT_EQ(mode_of(*c, "README.md"), 0755u) << "a fresh scan must read the stored mode back";
+    ASSERT_TRUE(c->chmod("README.md", 0600).has_value());
+  }
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  EXPECT_EQ(mode_of(*c, "README.md"), 0600u);
+}
+
+#ifdef _WIN32
+TEST_F(AgentTest, ChmodIsAcknowledgedButNotStoredWithoutMetadata) {
+  // Without --metadata a Windows agent has nowhere to keep the bits, and must
+  // still say yes: git aborts a clone when chmod fails.
+  LoopbackServer srv(root_, /*watch=*/false);
+  auto c = connect_client(srv.endpoint());
+  ASSERT_NE(c, nullptr);
+  ASSERT_TRUE(c->connect().has_value());
+  ASSERT_TRUE(c->fetch_snapshot().has_value());
+  ASSERT_TRUE(c->chmod("README.md", 0755).has_value());
+  // Nor may the live mirror pretend it took: git's core.filemode probe would
+  // conclude that modes stick on this volume.
+  EXPECT_EQ(c->with_tree([](const MetadataTree& t) { return t.node(*t.lookup("README.md")).attr.mode; }), 0644u);
+  auto fresh = connect_client(srv.endpoint());
+  ASSERT_NE(fresh, nullptr);
+  ASSERT_TRUE(fresh->connect().has_value());
+  ASSERT_TRUE(fresh->fetch_snapshot().has_value());
+  EXPECT_EQ(fresh->with_tree([](const MetadataTree& t) { return t.node(*t.lookup("README.md")).attr.mode; }), 0644u);
+}
+#endif
 }  // namespace
 }  // namespace wsld::agent
