@@ -140,9 +140,11 @@ jobs:
           Copy-Item build\linux-release\src\tools\wsldrive  staging\wsldrive-linux-x64
           Copy-Item build\linux-release\src\tools\wsldrived staging\wsldrived-linux-x64
           # Publish checksums so a download can be verified (the binaries are unsigned).
-          Get-ChildItem staging -File | Get-FileHash -Algorithm SHA256 |
-            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
-            Set-Content staging\SHA256SUMS.txt -Encoding ascii
+          # LF line endings, so `sha256sum -c SHA256SUMS.txt` works on Linux too
+          # (with CRLF it looks for files whose names end in a carriage return).
+          $sums = Get-ChildItem staging -File | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) }
+          [System.IO.File]::WriteAllText("$PWD\staging\SHA256SUMS.txt", (($sums -join "`n") + "`n"))
           Get-Content staging\SHA256SUMS.txt
 
       - name: Upload build artifacts (always, for inspection)
