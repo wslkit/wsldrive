@@ -33,6 +33,10 @@ struct MountRecord {
   // Empty when it does not. The record is readable by its user only.
   std::string control;
   std::string control_key;
+  // Direction B: where the FUSE mount really is, when `mountpoint` is a symlink
+  // to it (a mount under /mnt/wsl, visible to administrator terminals too).
+  // Paths spelled either way match. Empty when the mount is at `mountpoint`.
+  std::string target;
 };
 
 enum class PathStyle : std::uint8_t { Windows, Linux };
@@ -97,6 +101,20 @@ struct MountRelative {
 /// Whether a process exclusion list names `exe` (a file name), either alone or
 /// as the last component of a full path. Without case.
 [[nodiscard]] bool process_listed(std::span<const std::string> list, std::string_view exe);
+
+/// The name a Direction B mount of `mountpoint` (an absolute, normalised Linux
+/// path) gets under the shared /mnt/wsl tree: the path without its leading
+/// '/', with '%' and '-' escaped as %25 and %2D and '/' written as '-'.
+/// "/home/me/win" gives "home-me-win". Distinct paths give distinct names. A
+/// name longer than 200 bytes becomes "%h" and a 64-bit hash of the path in hex,
+/// which no escaped name can spell (its % is always followed by 25 or 2D).
+[[nodiscard]] std::string shared_mount_name(std::string_view mountpoint);
+
+/// Whether the mount at `mountpoint` is in a shared peer group, according to
+/// the text of /proc/self/mountinfo (mountpoints there escape space, tab,
+/// newline and backslash as octal). Only the last mount at that path counts,
+/// as it is the one on top.
+[[nodiscard]] bool mountinfo_is_shared(std::string_view mountinfo, std::string_view mountpoint);
 
 /// The mount record's on-disk form: a few "key=value" lines. InvalidArgument if
 /// a field holds a line break (it could not be read back).

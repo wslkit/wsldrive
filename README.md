@@ -301,6 +301,33 @@ Or attach to an agent started on Windows yourself:
 # nothing and would expose a read-write file server to the whole network.
 ```
 
+#### Terminals run as administrator see the mount too
+
+WSL runs programs started from an administrator window in a separate mount namespace, copied once
+from the normal one. A mount made at an ordinary path after that copy is invisible there, so a dev
+server in an administrator terminal would see an empty folder. A mount under `/mnt/wsl` reaches
+both, because WSL shares that folder across namespaces.
+
+So a Direction B mount goes to `/mnt/wsl/wsldrive-<uid>/<name>`, and the mountpoint you give
+(`~/win`) becomes a symlink to it. Paths through `~/win` work as before.
+- `pwd -P` and anything else that resolves links shows the `/mnt/wsl` path.
+- `wsldrive path` and `wsldrive fsmonitor` accept either spelling.
+- On unmount, `~/win` is an empty directory again.
+- After a crash or `wsl --shutdown`, the symlink is left dangling until the next mount, which
+  reuses it.
+
+`/mnt/wsl` is writable by every user in every distro, so nothing found there is trusted:
+- `wsldrive-<uid>` must be a real directory (not a symlink), owned by you, with mode 0700, and
+  `/mnt/wsl` must be sticky.
+- Only a missing or empty directory is turned into a symlink; anything with content is left alone.
+
+If any check fails, the mount is made at the path itself, as before, with a one-line note saying
+why. `--direct-mount` asks for that layout outright.
+
+The mount is also reachable from your other distros at the `/mnt/wsl` path. Only your own uid can
+open it, because wsldrive does not mount with `allow_other`, so even root in another distro is
+refused.
+
 ### Paths across a mount: `wsldrive path` and `wsldrive shell`
 
 `wslpath` does not know about wsldrive drive letters, and `wsl.exe` started from `W:\proj` does not
