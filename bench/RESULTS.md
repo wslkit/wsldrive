@@ -386,3 +386,55 @@ Reproduce: register hvsocket (`scripts\register-hvsocket.ps1`, elevated, then `w
 find the VM GUID with an elevated `hcsdiag list`, and mount with `--hvsocket --vm-guid <guid>`.
 For the client alone: `wsldrived --root ~/dir --listen vsock://any:5700 --insecure-no-auth` in WSL,
 then `wsldrive fetch --connect hv://{<guid>}:5700 --read big.bin --chunk 64` on Windows.
+
+## Re-measured for v0.10.0, 2026-12-16 (WSL 3.1.0.0, kernel 6.18.64.2)
+
+`scripts/bench-real.ps1`: 3000 files, median of five warm runs, ms. Each build ran twice,
+alternating with the other, against the same trees. The v0.9.0 column is the `v0.9.0` tag built
+from source and run on the same machine minutes apart, so the machine and WSL version are the same
+for both.
+
+| | v0.9.0 | v0.10.0 | OS path today |
+|---|--:|--:|--:|
+| **Direction A** read (Windows → WSL ext4) | 301–329 | 293–297 | 1890–1950 (`\\wsl.localhost`) |
+| Direction A walk | 11–13 | 10–12 | 38–56 |
+| **Direction B** read (WSL → Windows NTFS) | 407–413 | **227–232** | 4842–10436 (`/mnt/c`) |
+| Direction B walk | 13–14 | 13–18 | 137–532 |
+| native reference (A / B read) | 32–37 / 104–119 | 30–31 / 102 | |
+
+- **Direction B reads are 1.8× faster than v0.9.0.** That is #131/#142: no extra copies of a
+  read on either side. Direction A is unchanged, within noise.
+- **Direction A's walk is slower than the 7.5 ms of 2026-09-05**, but v0.9.0 is just as slow
+  today, so the change is in the machine or in WSL 3.1.0, not in wsldrive. A build from just
+  before #142 (e2e2b54) measured 20 ms walk / 344 ms read on the same afternoon. The variation
+  between back-to-back sessions on this machine is that large.
+- **`/mnt/c` is unpredictable** on this machine: one session read the tree in 4.8 s, the next
+  in 10.4 s, with no change in between. Its walk ranged 103–532 ms.
+- Direction B ran over loopback TCP. `doctor --probe-transport` measures a 0.16 ms round-trip
+  here, so the mount picks TCP, and hvsocket only matters for large files (below).
+- `bench-real.ps1` had rotted. Its Direction B part started `wsldrived` without a token, which
+  the agent has refused since auth landed, so the row read N/A. It also took the Linux binaries
+  from a hard-coded checkout path. It now lets the mount launch its own agent, and finds every
+  binary relative to the script, so an older checkout can be benchmarked side by side as above.
+
+### fsync
+
+200 × (4 KiB write + fsync), median of five runs, µs per call.
+
+| from | native | OS path | wsldrive |
+|---|--:|--:|--:|
+| Windows (`FlushFileBuffers`) | 349 (NTFS) | 1824 (`\\wsl.localhost`) | 308 (Direction A) |
+| WSL (`dd oflag=dsync`) | 1341 (ext4) | 184 (`/mnt/c`) | 479 (Direction B) |
+
+**wsldrive's fsync does not reach the disk**, in either direction. The mount sends its
+buffered writes to the agent and returns once the agent has written them. The agent never calls
+`fsync` or `FlushFileBuffers`, so the data is in the far side's page cache, safe from a crash of
+either wsldrive process but not from power loss or a VM reset. `/mnt/c` behaves the same way,
+judging by its 184 µs. `\\wsl.localhost` does flush, at ext4's cost. Tracked in #145.
+
+### Not measured
+
+- `memoryPageSize` (2 MiB pages, experimental in 3.1.0). It needs a `.wslconfig` change on
+  the user's machine. wsldrive keeps no state in guest memory beyond its caches, so nothing
+  points to a difference.
+- WSL 3.0.5: this machine has 3.1.0 only. The release checklist's manual pass covers 3.0.5.

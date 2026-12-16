@@ -19,17 +19,17 @@ param(
   # Keep ports outside Windows' reserved TCP ranges (see
   # `netsh interface ipv4 show excludedportrange protocol=tcp`); WSL2's NAT
   # honours them, so a reserved port fails to bind.
-  [int] $PortA = 51888,
-  [int] $PortB = 51890
+  [int] $PortA = 51888
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $winExe   = Join-Path $root 'build\msvc-release\src\tools\wsldrive.exe'
 $winAgent = Join-Path $root 'build\msvc-release\src\tools\wsldrived.exe'
-$linAgent = '/mnt/c/OpenSource/wsldrive/build/linux-release/src/tools/wsldrived'
-$linCli   = '/mnt/c/OpenSource/wsldrive/build/linux-release/src/tools/wsldrive'
-$bench    = '/mnt/c/OpenSource/wsldrive/scripts/bench'
+$rootWsl  = '/mnt/' + $root.Substring(0,1).ToLowerInvariant() + ($root.Substring(2) -replace '\\','/')  # this checkout, as WSL sees it
+$linAgent = "$rootWsl/build/linux-release/src/tools/wsldrived"
+$linCli   = "$rootWsl/build/linux-release/src/tools/wsldrive"
+$bench    = "$rootWsl/scripts/bench"
 
 function Wsl([string[]]$argv) { & wsl.exe -d $Distro -- @argv }
 function WslSh([string]$script, [string[]]$a) { (& wsl.exe -d $Distro -- bash "$bench/$script" @a) }
@@ -80,12 +80,11 @@ Write-Host "=== Direction B: WSL accessing Windows NTFS ===" -ForegroundColor Gr
 Row 'B' 'native (on Win, ref)' (Med-Win ${function:Win-Walk} $winTree) (Med-Win ${function:Win-Read} $winTree)
 Row 'B' '/mnt/c (9P/virtiofs)' (Med-Wsl 'walk.sh' $winTreeWsl) (Med-Wsl 'read.sh' $winTreeWsl)
 
-# Reverse roles: the WSL client listens and the Windows agent dials in, so the
-# connection is Windows->WSL (localhost forwarding) and needs no firewall change.
-# The mount runs under a persistent wsl.exe process so its listener stays up.
-$mountProc = Start-Process wsl.exe -ArgumentList '-d',$Distro,'--',$linCli,'mount','/tmp/benchB','--listen',"tcp://0.0.0.0:$PortB" -PassThru -NoNewWindow -RedirectStandardOutput "$env:TEMP\benchBm.out" -RedirectStandardError "$env:TEMP\benchBm.err"
-Start-Sleep -Milliseconds 1200  # let the WSL listener bind
-$agent = Start-Process $winAgent -ArgumentList "--root",$winTree,"--connect","tcp://127.0.0.1:$PortB","--exit-when-idle" -PassThru -NoNewWindow -RedirectStandardError "$env:TEMP\benchB.err"
+# The mount launches its own Windows agent through interop and hands it the auth
+# token (wsldrived refuses an unauthenticated peer). The mount runs under a
+# persistent wsl.exe process so it stays up for the measurements.
+$winAgentWsl = $rootWsl + '/build/msvc-release/src/tools/wsldrived.exe'
+$mountProc = Start-Process wsl.exe -ArgumentList '-d',$Distro,'--',$linCli,'mount','/tmp/benchB','--win-root',($winTree -replace '\\','/'),'--win-agent',$winAgentWsl -PassThru -NoNewWindow -RedirectStandardOutput "$env:TEMP\benchBm.out" -RedirectStandardError "$env:TEMP\benchBm.err"
 $up=$false; for($i=0;$i -lt 40;$i++){ Start-Sleep -Milliseconds 300; if((WslSh 'is-mounted.sh' @()).Trim() -eq 'yes'){$up=$true;break} }
 if($up){
   Row 'B' 'wsldrive FUSE mount' (Med-Wsl 'walk.sh' '/tmp/benchB') (Med-Wsl 'read.sh' '/tmp/benchB')
@@ -94,7 +93,6 @@ if($up){
   Row 'B' 'wsldrive FUSE mount' 'N/A' 'N/A'
   Write-Host "  (mount did not come up; check $env:TEMP\benchBm.err)" -ForegroundColor Yellow
 }
-Stop-Process -Id $agent.Id -Force -EA SilentlyContinue
 Stop-Process -Id $mountProc.Id -Force -EA SilentlyContinue
 Wsl @('bash','-c','fusermount3 -u /tmp/benchB 2>/dev/null; true') | Out-Null
 

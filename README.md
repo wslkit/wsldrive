@@ -15,17 +15,18 @@ every edit-build-test loop that spans the two worlds.
 
 `wsldrive` makes that boundary disappear. It keeps the whole directory tree's metadata in RAM on the
 side that's reading, caches file contents, and lets the kernel keep those pages warm behind it — so
-cross-boundary access runs **8–19× faster on reads** (more on metadata) than the paths Windows and WSL
+cross-boundary access runs **6–20× faster on reads** (more on metadata) than the paths Windows and WSL
 ship:
 
 |   | today (OS path) | with wsldrive | speedup |
-|---|--:|--:|--:|
+| **Windows reading WSL files** (read 3000 files) | 1920 ms (`\\wsl.localhost`) | 295 ms | **~6.5×** |
 | **Windows reading WSL files** (read 3000 files) | 2132 ms (`\\wsl.localhost`) | 259 ms | **~8×** |
-| **WSL reading Windows files** (read 3000 files) | 4182 ms (`/mnt/c`, virtiofs) | 225 ms | **~19×** |
-| directory walk, either direction | 50–165 ms | 7–11 ms | **~7–15×** |
+| **WSL reading Windows files** (read 3000 files) | 4842 ms or more (`/mnt/c`) | 230 ms | **~20× or more** |
+| directory walk, either direction | 41–137 ms or more | 10–18 ms | **~4–10×** |
 
 Both directions are read-write and mount *alongside* the built-in paths — nothing to replace, no kernel
-driver of its own (WinFsp on Windows, libfuse3 in WSL). Full numbers in [`bench/RESULTS.md`](bench/RESULTS.md).
+driver of its own (WinFsp on Windows, libfuse3 in WSL). Measured 2026-12-16 on WSL 3.1.0; full numbers in
+[`bench/RESULTS.md`](bench/RESULTS.md).
 
 - **Direction A — WSL2 ext4 as a Windows drive letter.** Windows-only tools (Visual Studio, GitHub
   Desktop, Explorer/Search, Unity, Office) reach a WSL source tree without paying the `\\wsl.localhost`
@@ -378,29 +379,31 @@ WSL2 only routes registered hvsocket services, so once per machine:
 
 ## Benchmarks
 
-Real-world cross-boundary numbers from `scripts/bench-real.ps1` on this dev machine (3000 small files
-across 60 dirs; median warm run, ms; "native" = the same workload run locally on the owning OS — the
-floor). Full methodology and notes in [`bench/RESULTS.md`](bench/RESULTS.md).
+Real-world cross-boundary numbers from `scripts/bench-real.ps1` on this dev machine, measured
+2026-12-16 on WSL 3.1.0 (kernel 6.18.64): 3000 small files across 60 directories, median of five
+warm runs, in ms. "native" is the same workload run locally on the owning OS, the floor. Full
+methodology and history in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 **Direction A — Windows reading a WSL2 ext4 tree:**
 
 | scenario | walk (enumerate) | read (all bytes) |
 |---|--:|--:|
-| native (in WSL, reference) | 4 ms | 39 ms |
-| `\\wsl.localhost` (Plan 9) | 104 ms | 2856 ms |
-| **wsldrive drive** | **39 ms** | **cold 574 / warm 366 ms** |
+| native (in WSL, reference) | 4–6 ms | 30–32 ms |
+| `\\wsl.localhost` (Plan 9) | 41 ms | 1890–1950 ms |
+| **wsldrive drive** | **10–12 ms** | **293–297 ms** |
 
 **Direction B — WSL reading a Windows NTFS tree:**
 
 | scenario | walk (enumerate) | read (all bytes) |
 |---|--:|--:|
-| native (on Windows, reference) | 10 ms | 118 ms |
-| `/mnt/c` (9P) | 119 ms | 5853 ms |
-| `/mnt/c` (virtiofs=true) | 406 ms | 7686 ms |
-| **wsldrive over hvsocket** | **12 ms** | **cold 621 / warm 383 ms** |
+| native (on Windows, reference) | 4 ms | 102 ms |
+| `/mnt/c` | 137–532 ms | 4842–10436 ms |
+| **wsldrive mount** | **13–18 ms** | **227–232 ms** |
 
-So ~2.7× walk / ~5–8× read vs `\\wsl.localhost` (Direction A), and ~10× vs both `/mnt/c` transports
-(Direction B) — with near-native metadata in both directions. Core micro-benchmarks (`core_bench`,
+So ~4× walk and ~6.5× read against `\\wsl.localhost` (Direction A), and 10× or more on metadata and
+20–45× on reads against `/mnt/c` (Direction B), whose times swing widely from run to run. Large
+files stream at about 1 GiB/s through a drive and 600 MB/s on a Direction B mount (see RESULTS.md,
+"Large files"). Core micro-benchmarks (`core_bench`,
 RelWithDebInfo):
 
 | operation | time |
