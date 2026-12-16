@@ -107,6 +107,8 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
 
 ### Fixed
 
+- `SHA256SUMS.txt` in a release now has Unix line endings, so `sha256sum -c SHA256SUMS.txt` works
+  on Linux. With Windows line endings it reported every file as missing.
 - **A directory's mtime changes when an entry is added or removed through a mount.** The mirror
   left the parent's mtime alone until the watcher reported the real one, and gave a new directory
   mtime 0. git's untracked cache trusts an unchanged directory stat, so
