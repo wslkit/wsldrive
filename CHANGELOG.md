@@ -50,7 +50,8 @@
   ([microsoft/WSL#42511](https://github.com/microsoft/WSL/issues/42511)). It keeps serving
   directory listings and cached files and fails other requests at once. When the distro is
   started by anything else, the drive comes back read-write by itself. `--wake-wsl` opts back in
-  to relaunching (#129).
+  to relaunching. `wsldrive doctor` suggests a Microsoft Defender exclusion for the drive and for
+  wsldrive's processes. Run elevated, it also reports whether one is already set (#129).
 - `mknod` on a regular file now works on the mount, instead of failing with `ENOSYS`.
 - **`wsldrive path` and `wsldrive shell`.** `wsldrive path [-w|-u] <path>` translates a path on a
   running mount to the same file on the other side and back, in both directions (`W:\src\x` ↔
