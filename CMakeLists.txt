@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 project(wsldrive
-  VERSION 0.9.0
+  VERSION 0.10.0
   DESCRIPTION "Native-speed file access across the WSL2 boundary"
   LANGUAGES C CXX)
 

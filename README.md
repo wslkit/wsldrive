@@ -30,10 +30,15 @@ driver of its own (WinFsp on Windows, libfuse3 in WSL). Measured 2026-12-16 on W
 
 - **Direction A — WSL2 ext4 as a Windows drive letter.** Windows-only tools (Visual Studio, GitHub
   Desktop, Explorer/Search, Unity, Office) reach a WSL source tree without paying the `\\wsl.localhost`
-  Plan 9 tax.
+  Plan 9 tax. Explorer and file watchers see changes made inside WSL, and the drive survives a
+  dropped connection: it reconnects by itself, and while WSL is stopped it keeps listing and
+  serving cached files without starting the VM again.
 - **Direction B — a Windows drive mounted inside WSL2.** Linux tools read/write an NTFS tree without the
   `/mnt/c` 9P/virtiofs tax — and a Windows-side edit fires `inotify`, so
-  [watch mode works](#watch-mode-works-inotify-across-the-boundary).
+  [watch mode works](#watch-mode-works-inotify-across-the-boundary). `chmod` and `chown` persist.
+- **Both directions:** `wsldrive path` / `wsldrive shell` translate paths and open a shell across a
+  mount, and [`wsldrive fsmonitor`](#faster-git-status-wsldrive-fsmonitor) lets `git status` ask the
+  mount what changed.
 
 WSL2 only. WSL1 has no VM boundary (DrvFs runs in the NT kernel, `\\wsl$` is served in-process), so it
 has neither problem and is unsupported by design.

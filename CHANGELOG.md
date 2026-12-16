@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.10.0
+
+Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/RESULTS.md`,
+"Re-measured for v0.10.0".
 
 ### Added
 
@@ -134,6 +137,14 @@
 - A listening socket inside WSL retries `bind()` and `listen()` when a signal
   interrupts them, instead of failing the mount. WSL fixed the same pattern in
   its own vsock code under mirrored networking (microsoft/WSL#42035).
+
+### Known limitations
+
+- **`fsync` on a mount does not reach the far side's disk.** It returns once the agent has written
+  the data, which is then in the far side's page cache: safe from a crash of either wsldrive
+  process, but not from power loss or a VM reset. `/mnt/c` behaves the same way (#145).
+- Direction A cannot mark uncached files offline (`FILE_ATTRIBUTE_OFFLINE`) while WSL is stopped:
+  WinFsp's FUSE layer does not pass that attribute through (#129).
 
 ## v0.9.0
  — first public release
