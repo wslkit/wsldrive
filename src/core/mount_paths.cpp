@@ -139,15 +139,30 @@ struct Match {
 // Longest-prefix match of `path` against each mount's root on the same side.
 // Records whose root does not parse are skipped, not fatal: one bad record must
 // not take every other mount's translation down with it.
-template <class RootOf, class Split>
-Match best_match(const SplitPath& path, std::span<const MountRecord> mounts, RootOf root_of, Split split,
-                 bool ignore_case) {
+// A Direction B mount under /mnt/wsl is reached through a symlink, so a Linux
+// path may spell it either way: through the link, or the way getcwd() resolves
+// it. Both match.
+const std::string& linux_alias_of(const MountRecord& m) {
+  static const std::string kNone;
+  return m.direction == MountDirection::WindowsOnWsl ? m.target : kNone;
+}
+const std::string& no_alias(const MountRecord&) {
+  static const std::string kNone;
+  return kNone;
+}
+
+template <class RootOf, class AliasOf, class Split>
+Match best_match(const SplitPath& path, std::span<const MountRecord> mounts, RootOf root_of, AliasOf alias_of,
+                 Split split, bool ignore_case) {
   Match best;
   for (const MountRecord& m : mounts) {
-    auto root = split(root_of(m));
-    if (!root) continue;
-    const auto len = prefix_len(*root, path, ignore_case);
-    if (len && (best.mount == nullptr || *len > best.depth)) best = {&m, *len};
+    for (const std::string* r : {&root_of(m), &alias_of(m)}) {
+      if (r->empty()) continue;
+      auto root = split(*r);
+      if (!root) continue;
+      const auto len = prefix_len(*root, path, ignore_case);
+      if (len && (best.mount == nullptr || *len > best.depth)) best = {&m, *len};
+    }
   }
   return best;
 }
@@ -177,7 +192,7 @@ Result<std::string> normalize_linux_path(std::string_view path) {
 Result<TranslatedPath> to_linux_path(std::string_view windows_path, std::span<const MountRecord> mounts) {
   auto in = split_windows(windows_path);
   if (!in) return fail(in.error());
-  const Match m = best_match(*in, mounts, windows_root_of, split_windows, /*ignore_case=*/true);
+  const Match m = best_match(*in, mounts, windows_root_of, no_alias, split_windows, /*ignore_case=*/true);
   if (m.mount == nullptr) return fail(Errc::NotFound);
   auto out = split_linux(linux_root_of(*m.mount));
   if (!out) return fail(Errc::Corrupt);
@@ -195,7 +210,7 @@ Result<TranslatedPath> to_linux_path(std::string_view windows_path, std::span<co
 Result<TranslatedPath> to_windows_path(std::string_view linux_path, std::span<const MountRecord> mounts) {
   auto in = split_linux(linux_path);
   if (!in) return fail(in.error());
-  const Match m = best_match(*in, mounts, linux_root_of, split_linux, /*ignore_case=*/false);
+  const Match m = best_match(*in, mounts, linux_root_of, linux_alias_of, split_linux, /*ignore_case=*/false);
   if (m.mount == nullptr) return fail(Errc::NotFound);
   auto out = split_windows(windows_root_of(*m.mount));
   if (!out) return fail(Errc::Corrupt);
@@ -228,8 +243,8 @@ Result<MountRelative> mount_relative(std::string_view local_path, std::span<cons
   const auto local_root = [&](const MountRecord& m) -> const std::string& {
     return m.direction == here ? m.mountpoint : kNone;
   };
-  const Match m = win ? best_match(*in, mounts, local_root, split_windows, /*ignore_case=*/true)
-                      : best_match(*in, mounts, local_root, split_linux, /*ignore_case=*/false);
+  const Match m = win ? best_match(*in, mounts, local_root, no_alias, split_windows, /*ignore_case=*/true)
+                      : best_match(*in, mounts, local_root, linux_alias_of, split_linux, /*ignore_case=*/false);
   if (m.mount == nullptr) return fail(Errc::NotFound);
   MountRelative out{m.mount, {}};
   for (std::size_t i = m.depth; i < in->comps.size(); ++i) {
@@ -249,6 +264,70 @@ bool windows_path_listed(std::span<const std::string> list, std::string_view pat
     if (have && iequals(*have, *want)) return true;
   }
   return false;
+}
+
+std::string shared_mount_name(std::string_view mountpoint) {
+  while (!mountpoint.empty() && mountpoint.front() == '/') mountpoint.remove_prefix(1);
+  std::string out;
+  out.reserve(mountpoint.size() + 8);
+  for (const char c : mountpoint) {
+    if (c == '%')
+      out += "%25";
+    else if (c == '-')
+      out += "%2D";
+    else if (c == '/')
+      out += '-';
+    else
+      out += c;
+  }
+  if (out.size() <= 200) return out;
+  std::uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a
+  for (const char c : mountpoint) {
+    h ^= static_cast<unsigned char>(c);
+    h *= 0x100000001b3ULL;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hashed = "%h";
+  for (int shift = 60; shift >= 0; shift -= 4) hashed += kHex[(h >> shift) & 0xF];
+  return hashed;
+}
+
+bool mountinfo_is_shared(std::string_view mountinfo, std::string_view mountpoint) {
+  // mountinfo spells space, tab, newline and backslash in a mountpoint as \ooo.
+  const auto unescape = [](std::string_view s) {
+    const auto octal = [](char c) { return c >= '0' && c <= '7'; };
+    std::string r;
+    r.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\\' && s.size() - i >= 4 && octal(s[i + 1]) && octal(s[i + 2]) && octal(s[i + 3])) {
+        r += static_cast<char>(((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) | (s[i + 3] - '0'));
+        i += 3;
+      } else {
+        r += s[i];
+      }
+    }
+    return r;
+  };
+  const auto next = [](std::string_view& s) {
+    const std::size_t sp = s.find(' ');
+    const std::string_view tok = s.substr(0, sp);
+    s = sp == std::string_view::npos ? std::string_view{} : s.substr(sp + 1);
+    return tok;
+  };
+  bool shared = false;
+  while (!mountinfo.empty()) {
+    const std::size_t nl = mountinfo.find('\n');
+    std::string_view line = mountinfo.substr(0, nl);
+    mountinfo = nl == std::string_view::npos ? std::string_view{} : mountinfo.substr(nl + 1);
+    // id parent major:minor root mountpoint options [optional fields...] - fstype source super-options
+    for (int i = 0; i < 4; ++i) (void)next(line);
+    if (line.empty() || unescape(next(line)) != mountpoint) continue;
+    (void)next(line);  // the per-mount options
+    shared = false;    // a later line at the same path is the mount on top
+    for (std::string_view tok = next(line); !tok.empty() && tok != "-"; tok = next(line))
+      if (tok.starts_with("shared:")) shared = true;
+  }
+  return shared;
 }
 
 bool process_listed(std::span<const std::string> list, std::string_view exe) {
@@ -274,7 +353,7 @@ std::string local_spelling(const MountRecord& mount, std::string_view rel) {
 }
 
 Result<std::string> format_mount_record(const MountRecord& rec) {
-  for (const std::string* f : {&rec.mountpoint, &rec.far_root, &rec.distro, &rec.control, &rec.control_key})
+  for (const std::string* f : {&rec.mountpoint, &rec.far_root, &rec.distro, &rec.control, &rec.control_key, &rec.target})
     if (f->find_first_of("\r\n") != std::string::npos) return fail(Errc::InvalidArgument);
   std::string out = "direction=";
   out += rec.direction == MountDirection::WslOnWindows ? "wsl-on-windows" : "windows-on-wsl";
@@ -284,6 +363,7 @@ Result<std::string> format_mount_record(const MountRecord& rec) {
   out += "\npid=" + std::to_string(rec.pid);
   if (!rec.control.empty()) out += "\ncontrol=" + rec.control;
   if (!rec.control_key.empty()) out += "\ncontrol_key=" + rec.control_key;
+  if (!rec.target.empty()) out += "\ntarget=" + rec.target;
   out += '\n';
   return out;
 }
@@ -318,6 +398,8 @@ Result<MountRecord> parse_mount_record(std::string_view text) {
       rec.control = val;
     } else if (key == "control_key") {
       rec.control_key = val;
+    } else if (key == "target") {
+      rec.target = val;
     } else if (key == "distro") {
       rec.distro = val;
     } else if (key == "pid") {

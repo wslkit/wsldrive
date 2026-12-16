@@ -17,7 +17,8 @@ MountRecord direction_a(std::string drive, std::string wsl_root, std::string dis
           .distro = std::move(distro),
           .pid = 100,
           .control = {},
-          .control_key = {}};
+          .control_key = {},
+          .target = {}};
 }
 
 MountRecord direction_b(std::string dir, std::string win_root) {
@@ -27,7 +28,8 @@ MountRecord direction_b(std::string dir, std::string win_root) {
           .distro = "Ubuntu",
           .pid = 200,
           .control = {},
-          .control_key = {}};
+          .control_key = {},
+          .target = {}};
 }
 
 std::string linux_of(std::string_view win, const std::vector<MountRecord>& m) {
@@ -274,6 +276,62 @@ TEST(MountPaths, LocalSpellingEscapesOnlyForADirectionADrive) {
   EXPECT_EQ(local_spelling(a, "dir/a:b/"), "dir/" + odd + "/");  // a subtree keeps its slash
   EXPECT_EQ(local_spelling(a, "plain/name.txt"), "plain/name.txt");
   EXPECT_EQ(local_spelling(b, "dir/a:b/f"), "dir/a:b/f");
+}
+
+TEST(MountPaths, SharedMountNameIsReadableAndUnambiguous) {
+  EXPECT_EQ(shared_mount_name("/home/me/win"), "home-me-win");
+  // '-' and '/' would otherwise collide: "a-/b" and "a/-b" must differ.
+  EXPECT_EQ(shared_mount_name("/a-/b"), "a%2D-b");
+  EXPECT_EQ(shared_mount_name("/a/-b"), "a-%2Db");
+  EXPECT_EQ(shared_mount_name("/100%/x"), "100%25-x");
+  const std::string long_path = "/" + std::string(300, 'x');
+  const std::string hashed = shared_mount_name(long_path);
+  EXPECT_TRUE(hashed.starts_with("%h"));
+  EXPECT_EQ(hashed.size(), 18U);  // "%h" + 16 hex digits
+  EXPECT_NE(hashed, shared_mount_name(long_path + "y"));
+}
+
+TEST(MountPaths, MountinfoSaysWhetherAMountIsShared) {
+  // The lines WSL 3.1.0 writes for these mounts (other fields shortened).
+  const std::string mi =
+      "322 1 8:48 / / rw,relatime - ext4 /dev/sdd rw\n"
+      "330 322 0:44 / /mnt/wsl rw,relatime shared:1 - tmpfs none rw\n"
+      "341 322 0:56 / /mnt/c rw,noatime shared:27 master:3 - 9p drvfs rw\n"
+      "352 322 0:60 / /tmp/a\\040b rw,relatime shared:9 - tmpfs none rw\n"
+      "360 322 0:78 / /tmp/wsld rw,relatime - fuse /dev/fuse rw\n";
+  EXPECT_TRUE(mountinfo_is_shared(mi, "/mnt/wsl"));
+  EXPECT_TRUE(mountinfo_is_shared(mi, "/mnt/c"));
+  EXPECT_TRUE(mountinfo_is_shared(mi, "/tmp/a b"));  // octal escape decoded
+  EXPECT_FALSE(mountinfo_is_shared(mi, "/"));
+  EXPECT_FALSE(mountinfo_is_shared(mi, "/tmp/wsld"));
+  EXPECT_FALSE(mountinfo_is_shared(mi, "/mnt"));  // not a mountpoint at all
+  // A private mount on top of a shared one is what counts.
+  EXPECT_FALSE(mountinfo_is_shared(mi + "400 330 0:90 / /mnt/wsl rw - tmpfs none rw\n", "/mnt/wsl"));
+  // "shared:" after the separator is a super-option, not a peer group.
+  EXPECT_FALSE(mountinfo_is_shared("1 1 0:1 / /x rw - fuse shared:5 rw\n", "/x"));
+  EXPECT_FALSE(mountinfo_is_shared("", "/mnt/wsl"));
+}
+
+TEST(MountPaths, AMountUnderMntWslMatchesEitherSpelling) {
+  MountRecord b = direction_b("/home/me/win", "C:\\Users\\me");
+  b.target = "/mnt/wsl/wsldrive-1000/home-me-win";
+  auto text = format_mount_record(b);
+  ASSERT_TRUE(text);
+  auto back = parse_mount_record(*text);
+  ASSERT_TRUE(back);
+  EXPECT_EQ(back->target, b.target);
+  EXPECT_EQ(parse_mount_record(*format_mount_record(direction_b("/x", "C:\\x")))->target, "");
+
+  const std::vector<MountRecord> m{b};
+  // getcwd() inside the mount gives the target; both spellings translate.
+  EXPECT_EQ(to_windows_path("/home/me/win/src/a.c", m)->path, "C:\\Users\\me\\src\\a.c");
+  EXPECT_EQ(to_windows_path("/mnt/wsl/wsldrive-1000/home-me-win/src/a.c", m)->path, "C:\\Users\\me\\src\\a.c");
+  // Back to Linux it is spelled the way the user named the mountpoint.
+  EXPECT_EQ(to_linux_path("C:\\Users\\me\\src", m)->path, "/home/me/win/src");
+  auto rel = mount_relative("/mnt/wsl/wsldrive-1000/home-me-win/repo/src", m);
+  ASSERT_TRUE(rel);
+  EXPECT_EQ(rel->rel, "repo/src");
+  EXPECT_FALSE(mount_relative("/mnt/wsl/wsldrive-1000/other", m));
 }
 
 TEST(MountPaths, DefenderExclusionMatching) {

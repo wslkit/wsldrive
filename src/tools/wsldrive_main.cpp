@@ -25,6 +25,7 @@
 #endif
 #ifdef WSLDRIVE_HAVE_MOUNT
 #include "mount/fuse_mount.hpp"
+#include "mount/shared_mountpoint.hpp"
 #include <atomic>
 #endif
 #include <filesystem>
@@ -403,6 +404,8 @@ void usage() {
 #if defined(WSLDRIVE_HAVE_MOUNT) && !defined(_WIN32)
       "  wsldrive mount <dir> --win-root <winpath> --win-agent <wsldrived.exe> [--hvsocket [--vm-guid G]]\n"
       "     add --metadata                                    (keep chmod on NTFS, DrvFs-compatible)\n"
+      "     add --direct-mount                                (mount at <dir> itself; terminals run as\n"
+      "                                                        administrator will not see it)\n"
       "                                                       (Direction B: serve a Windows path into WSL)\n"
 #endif
 #ifdef WSLDRIVE_HAVE_WINFSP
@@ -928,6 +931,7 @@ int main(int argc, char** argv) {
     bool writeback = false;
     bool hvsocket = false;
     bool prefetch = true;
+    bool direct_mount = false;  // Linux: mount at the path itself, not under /mnt/wsl (#149)
     bool notify_changes = true;
     bool ntfs_metadata = false;
     bool reconnect = true;
@@ -957,6 +961,8 @@ int main(int argc, char** argv) {
         reconnect = false;
       else if (a == "--reconnect-timeout")
         reconnect_wait = std::chrono::seconds(std::stoul(val()));
+      else if (a == "--direct-mount")
+        direct_mount = true;
       else if (a == "--no-prefetch")
         prefetch = false;
       else if (a == "--metadata")
@@ -1042,12 +1048,41 @@ int main(int argc, char** argv) {
       return 2;
     }
 
+    std::string fuse_at = mountpoint;  // where the FUSE mount itself goes
 #ifndef _WIN32
-    // Linux (Direction B): the FUSE mountpoint must exist as an empty directory.
-    {
-      std::error_code ec;
-      std::filesystem::create_directories(mountpoint, ec);
+    // Linux (Direction B). A mount made here is invisible to programs started
+    // from an administrator window, which WSL runs in a mount namespace of
+    // their own. Under /mnt/wsl it propagates to both, so the mount goes there
+    // and the mountpoint becomes a symlink to it (#149). Failing any of the
+    // checks behind that, it is made at the path itself, as before.
+    std::optional<wsld::mount::SharedMountpoint> shared;
+    if (!direct_mount) {
+      if (auto abs = wsld::normalize_linux_path(make_absolute(mountpoint))) {
+        auto d = wsld::mount::prepare_shared_mountpoint(*abs);
+        if (d.use) {
+          shared = d.where;
+          fuse_at = d.where.target;
+        } else if (!d.reason.empty()) {
+          std::fprintf(stderr,
+                       "wsldrive: note: mounting at %s itself, so terminals run as administrator will not see it\n"
+                       "  (%s)\n",
+                       mountpoint.c_str(), d.reason.c_str());
+        }
+      }
     }
+    // Runs after the FUSE mount (declared later) is gone, on every way out.
+    struct SharedRelease {
+      std::optional<wsld::mount::SharedMountpoint>& s;
+      ~SharedRelease() {
+        if (s) wsld::mount::release_shared_mountpoint(*s);
+      }
+    } shared_release{shared};
+    if (!shared) {
+      std::error_code ec;
+      std::filesystem::create_directories(mountpoint, ec);  // the FUSE mountpoint must exist
+    }
+#else
+    (void)direct_mount;
 #endif
 
     (void)distro;
@@ -1225,7 +1260,7 @@ int main(int argc, char** argv) {
       if (dirs > 0) std::printf("prefetching %zu directories in the background...\n", dirs);
     }
     wsld::mount::FuseMount fm(root);
-    if (auto r = fm.mount(mountpoint, writeback, notify_changes); !r) {
+    if (auto r = fm.mount(fuse_at, writeback, notify_changes); !r) {
       std::fprintf(stderr, "wsldrive: mount failed: %s\n", wsld::to_string(r.error()));
       return 1;
     }
@@ -1245,7 +1280,8 @@ int main(int argc, char** argv) {
                                    .distro = distro,
                                    .pid = wsld::tools::current_pid(),
                                    .control = {},
-                                   .control_key = {}};
+                                   .control_key = {},
+                                   .target = {}};
     }
 #elif !defined(_WIN32)
     if (!win_root.empty()) {
@@ -1259,7 +1295,8 @@ int main(int argc, char** argv) {
                                    .distro = wsl_distro != nullptr ? wsl_distro : "",
                                    .pid = wsld::tools::current_pid(),
                                    .control = {},
-                                   .control_key = {}};
+                                   .control_key = {},
+                                   .target = shared ? shared->target : std::string{}};
     }
 #endif
     // git's fsmonitor hook (`wsldrive fsmonitor`) finds the mount through its

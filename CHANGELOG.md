@@ -107,6 +107,18 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
 
 ### Fixed
 
+- **A Direction B mount is visible from terminals run as administrator.** WSL gives programs
+  started from an elevated window a mount namespace of their own, copied once from the normal one.
+  A mount made after that copy never appeared there, so a dev server in an administrator terminal
+  saw an empty folder. The mount now goes under `/mnt/wsl`, which WSL shares across namespaces,
+  and the mountpoint becomes a symlink to it. `/mnt/wsl` is world-writable, so wsldrive checks
+  its directory there:
+  - it must be yours, private and not a symlink;
+  - it is only used to replace a missing or empty mountpoint.
+
+  Otherwise the mount is made at the path itself, as before, with a note. `--direct-mount` asks
+  for that outright. As a side effect, a mount that crashed is detached and replaced by the next
+  one, instead of failing with "Transport endpoint is not connected" (#149).
 - `SHA256SUMS.txt` in a release now has Unix line endings, so `sha256sum -c SHA256SUMS.txt` works
   on Linux. With Windows line endings it reported every file as missing.
 - **A directory's mtime changes when an entry is added or removed through a mount.** The mirror

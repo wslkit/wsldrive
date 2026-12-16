@@ -26,3 +26,10 @@ target_link_libraries(agent_tests PRIVATE wsldrive::agent GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(core_tests DISCOVERY_MODE PRE_TEST)
 gtest_discover_tests(agent_tests DISCOVERY_MODE PRE_TEST)
+
+# The mount library's Linux-only pieces that need no FUSE mount to test.
+if(TARGET wsldrive_mount AND NOT WIN32)
+  add_executable(mount_tests shared_mountpoint_test.cpp)
+  target_link_libraries(mount_tests PRIVATE wsldrive::mount GTest::gtest_main)
+  gtest_discover_tests(mount_tests DISCOVERY_MODE PRE_TEST)
+endif()
