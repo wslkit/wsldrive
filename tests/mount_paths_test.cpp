@@ -276,6 +276,23 @@ TEST(MountPaths, LocalSpellingEscapesOnlyForADirectionADrive) {
   EXPECT_EQ(local_spelling(b, "dir/a:b/f"), "dir/a:b/f");
 }
 
+TEST(MountPaths, DefenderExclusionMatching) {
+  const std::vector<std::string> paths{"w:", "C:\\Users\\me\\src\\", "D:/Data", "not a path"};
+  EXPECT_TRUE(windows_path_listed(paths, "W:\\"));  // "w:" is the drive root
+  EXPECT_TRUE(windows_path_listed(paths, "c:\\users\\ME\\src"));
+  EXPECT_TRUE(windows_path_listed(paths, "D:\\data\\"));
+  EXPECT_FALSE(windows_path_listed(paths, "C:\\Users\\me"));  // a parent is not the same exclusion here
+  EXPECT_FALSE(windows_path_listed(paths, "X:\\"));
+  EXPECT_FALSE(windows_path_listed(paths, "relative"));
+  EXPECT_FALSE(windows_path_listed({}, "W:\\"));
+
+  const std::vector<std::string> procs{"WSLDRIVE.EXE", "C:\\Program Files\\wsldrive\\wsldrived.exe", "other.exe"};
+  EXPECT_TRUE(process_listed(procs, "wsldrive.exe"));
+  EXPECT_TRUE(process_listed(procs, "wsldrived.exe"));  // the last component of a full path
+  EXPECT_FALSE(process_listed(procs, "wsldrivew.exe"));
+  EXPECT_FALSE(process_listed(procs, "drive.exe"));
+}
+
 TEST(MountPaths, RecordParsingIsStrictWhereItMatters) {
   // CRLF (a file edited on Windows) and unknown keys are fine.
   auto r = parse_mount_record("direction=wsl-on-windows\r\nmountpoint=W:\r\nfar_root=/x\r\npid=7\r\nfuture=1\r\n");

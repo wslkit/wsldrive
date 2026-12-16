@@ -89,6 +89,15 @@ struct MountRelative {
 /// Direction A drive, unchanged otherwise. A trailing '/' is kept.
 [[nodiscard]] std::string local_spelling(const MountRecord& mount, std::string_view rel);
 
+/// Whether an antivirus exclusion list (Microsoft Defender's, as stored) covers
+/// exactly `path`: compared as Windows paths, without case, `/` and `\\`
+/// alike, a trailing separator ignored. Entries that do not parse are skipped.
+[[nodiscard]] bool windows_path_listed(std::span<const std::string> list, std::string_view path);
+
+/// Whether a process exclusion list names `exe` (a file name), either alone or
+/// as the last component of a full path. Without case.
+[[nodiscard]] bool process_listed(std::span<const std::string> list, std::string_view exe);
+
 /// The mount record's on-disk form: a few "key=value" lines. InvalidArgument if
 /// a field holds a line break (it could not be read back).
 [[nodiscard]] Result<std::string> format_mount_record(const MountRecord& rec);

@@ -241,6 +241,24 @@ Result<MountRelative> mount_relative(std::string_view local_path, std::span<cons
   return out;
 }
 
+bool windows_path_listed(std::span<const std::string> list, std::string_view path) {
+  auto want = normalize_windows_path(path);
+  if (!want) return false;
+  for (const std::string& e : list) {
+    auto have = normalize_windows_path(e);
+    if (have && iequals(*have, *want)) return true;
+  }
+  return false;
+}
+
+bool process_listed(std::span<const std::string> list, std::string_view exe) {
+  for (std::string_view e : list) {
+    if (const std::size_t sep = e.find_last_of("\\/"); sep != std::string_view::npos) e.remove_prefix(sep + 1);
+    if (iequals(e, exe)) return true;
+  }
+  return false;
+}
+
 std::string local_spelling(const MountRecord& mount, std::string_view rel) {
   if (mount.direction != MountDirection::WslOnWindows) return std::string(rel);
   std::string out;

@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -223,6 +224,46 @@ void print_path_line(std::string_view s) {
 }
 
 #ifdef _WIN32
+// Microsoft Defender's path and process exclusions, from the registry. Only an
+// elevated process may read them (as with Get-MpPreference); the key's absence
+// means Defender is not the antivirus here.
+struct DefenderExclusions {
+  enum class State : std::uint8_t { NoDefender, Unreadable, Read };
+  State state = State::NoDefender;
+  std::vector<std::string> paths;      // UTF-8, as stored
+  std::vector<std::string> processes;  // file names or full paths
+
+  [[nodiscard]] bool has_path(std::string_view p) const { return wsld::windows_path_listed(paths, p); }
+  [[nodiscard]] bool has_process(std::string_view exe) const { return wsld::process_listed(processes, exe); }
+};
+
+DefenderExclusions read_defender_exclusions() {
+  DefenderExclusions out;
+  HKEY root = nullptr;
+  if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender", 0, KEY_READ, &root) !=
+      ERROR_SUCCESS)
+    return out;  // an ordinary user can open this one; failing means no Defender
+  ::RegCloseKey(root);
+  const auto names = [&](const wchar_t* sub, std::vector<std::string>& into) {
+    HKEY k = nullptr;
+    const std::wstring path = std::wstring(L"SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\") + sub;
+    const LSTATUS st = ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ, &k);
+    if (st == ERROR_FILE_NOT_FOUND) return true;  // no exclusions of this kind
+    if (st != ERROR_SUCCESS) return false;
+    for (DWORD i = 0;; ++i) {
+      wchar_t name[32768];
+      DWORD len = static_cast<DWORD>(std::size(name));
+      if (::RegEnumValueW(k, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+      into.push_back(wsld::platform::win::to_utf8(std::wstring_view(name, len)));
+    }
+    ::RegCloseKey(k);
+    return true;
+  };
+  out.state = names(L"Paths", out.paths) && names(L"Processes", out.processes) ? DefenderExclusions::State::Read
+                                                                                : DefenderExclusions::State::Unreadable;
+  return out;
+}
+
 std::string current_dir_utf8() {
   std::error_code ec;
   const std::filesystem::path cwd = std::filesystem::current_path(ec);
@@ -814,6 +855,46 @@ int main(int argc, char** argv) {
           std::printf("       slow: Direction B needs the Hyper-V socket transport on this machine\n");
       } else {
         std::printf("[warn] transport probe: could not measure (no bash /dev/tcp in the distro?)\n");
+      }
+    }
+
+    // Microsoft Defender reads a file through the drive to scan it, which
+    // makes every first open slow, and touching a stopped distro through
+    // \\wsl.localhost is what restarts WSL behind a `wsl --shutdown`
+    // (microsoft/WSL#42511). An exclusion for the drive and for wsldrive's
+    // own processes avoids both. Advice only, never a failure (#129).
+    {
+      std::vector<std::string> drives;
+      for (const wsld::MountRecord& m : wsld::tools::active_mounts())
+        if (m.direction == wsld::MountDirection::WslOnWindows) drives.push_back(m.mountpoint);
+      const DefenderExclusions ex = read_defender_exclusions();
+      std::string cmd = "Add-MpPreference -ExclusionPath ";
+      if (drives.empty()) {
+        cmd += "'W:\\'";
+      } else {
+        for (std::size_t i = 0; i < drives.size(); ++i) cmd += (i == 0 ? "'" : ",'") + drives[i] + "'";
+      }
+      cmd += " -ExclusionProcess 'wsldrive.exe','wsldrived.exe'";
+      if (ex.state == DefenderExclusions::State::NoDefender) {
+        // Another antivirus product; nothing here can say what it does.
+      } else if (ex.state == DefenderExclusions::State::Unreadable) {
+        std::printf("[info] Microsoft Defender: an exclusion keeps it from scanning every file through the drive\n"
+                    "       (only an elevated prompt can see whether one exists). From an elevated PowerShell:\n"
+                    "       %s\n",
+                    cmd.c_str());
+      } else {
+        std::vector<std::string> missing;
+        for (const std::string& d : drives)
+          if (!ex.has_path(d)) missing.push_back(d);
+        const bool procs = ex.has_process("wsldrive.exe") && ex.has_process("wsldrived.exe");
+        if (missing.empty() && procs) {
+          std::printf("[ok]   Microsoft Defender excludes %s wsldrive's processes\n",
+                      drives.empty() ? "" : "the mounted drives and");
+        } else {
+          std::printf("[warn] Microsoft Defender scans %s; from an elevated PowerShell:\n       %s\n",
+                      missing.empty() ? "files wsldrive's processes open" : "every file read through the drive",
+                      cmd.c_str());
+        }
       }
     }
 
