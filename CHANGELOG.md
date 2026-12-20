@@ -129,6 +129,13 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   as a staircase, with each line starting where the previous one ended. Prompts in the interactive
   installer also stopped showing what you typed. The script cut `wsl.exe` off as soon as it had
   the first line of output, before `wsl.exe` could restore the console mode it had changed.
+- Upgrading with the GUI installer while a drive was mounted could fail with
+  `install.ps1 exited with code 1` (`cp: ... wsldrived: Text file busy`). The setup program
+  stops the mount before the script runs, so the script found nothing to stop and left the agent
+  running inside the distro. The script now always stops that agent. It also installs the Linux
+  binaries by copying them to a temporary name and renaming that over the old file, which works
+  even while the old binary is still running. If that step fails, it reports the real error;
+  under Windows PowerShell 5.1 it used to stop on the first line of error output instead.
 - When WSL itself fails to start, `wsldrive doctor` now prints WSL's error code. For
   `ERROR_LOGON_TYPE_NOT_GRANTED` it also suggests the fix: `Restart-Service vmcompute` from an
   elevated prompt. That error appears when a group policy refresh takes the "Log on as a

@@ -347,11 +347,21 @@ function Stage-Into-Wsl([string]$srcWin, [string]$name, [string]$d) {
   Copy-Item -Force $srcWin $staged
   $srcWsl = To-WslPath $staged
   $dest = "$hm/.local/bin/$name"
-  & wsl.exe -d $d -- sh -c "mkdir -p '$hm/.local/bin' && cp '$srcWsl' '$dest' && chmod +x '$dest'" 2>$null
+  # Copy beside the old binary and rename over it: cp onto a binary that is
+  # still running fails with "Text file busy", but a rename does not (the old
+  # process keeps the old file). The shell's stderr is folded into stdout,
+  # because Windows PowerShell 5.1 turns a native command's stderr into a
+  # terminating error under ErrorActionPreference=Stop, and the message below
+  # would never be reached.
+  $eap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & wsl.exe -d $d -- sh -c "{ mkdir -p '$hm/.local/bin' && cp '$srcWsl' '$dest.new' && chmod +x '$dest.new' && mv -f '$dest.new' '$dest'; } 2>&1 || { rm -f '$dest.new'; exit 1; }" 2>&1
+  } finally { $ErrorActionPreference = $eap }
   if ($LASTEXITCODE -ne 0) {
     # Silently returning a path here would register a task pointing at a binary
     # that is not there, and the mount would never come up.
-    throw "Could not copy $name into ${d}:$dest (is /mnt/c mounted in the distro? exit $LASTEXITCODE)."
+    throw "Could not copy $name into ${d}:$dest (exit $LASTEXITCODE): $(($out | ForEach-Object { "$_" }) -join ' ')"
   }
   return $dest
 }
@@ -636,6 +646,15 @@ if ($running.Count -gt 0 -or (Get-Process wsldrive,wsldrivew -ErrorAction Silent
     }
     Start-Sleep -Milliseconds 800   # let the file handles drop
     Warn 'Mounted drives were unmounted so the binaries could be replaced; they are re-started below.'
+  }
+}
+# The GUI installer stops the tasks and the Windows processes before this script
+# runs, so the check above can find nothing while the agent in the distro is
+# still up. A leftover agent holds the loopback port the new mount is about to
+# use, so end it here either way.
+if (-not $DryRun) {
+  foreach ($d in @($mounts | ForEach-Object { $_.Distro } | Select-Object -Unique)) {
+    & wsl.exe -d $d -- sh -c 'pkill -x wsldrived; pkill -x wsldrive; true' 2>$null | Out-Null
   }
 }
 
