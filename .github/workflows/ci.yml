@@ -199,6 +199,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" }
           if ($out -notmatch 'would unregister hvsocket service GUIDs') { throw 'uninstall plan is incomplete' }
           if ($out -notmatch 'Uninstalled') { throw 'uninstall did not run to the end' }
+      - name: Dry run - uninstall from the GUI uninstaller leaves the folder to it
+        shell: pwsh
+        run: |
+          # The setup program's uninstaller runs install.ps1 -Uninstall while it
+          # holds unins000.dat open; deleting the folder then only fails noisily.
+          New-Item -ItemType Directory -Force -Path gui-app | Out-Null
+          Set-Content gui-app\unins000.dat 'placeholder'
+          $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\scripts\install.ps1 -Uninstall -DryRun -Unattended -InstallDir gui-app 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" }
+          if ($out -notmatch "would leave .*gui-app to the setup program's uninstaller") { throw 'the script would delete the folder the GUI uninstaller owns' }
       - name: Compile the GUI installer (Inno Setup)
         shell: pwsh
         run: |
