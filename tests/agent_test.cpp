@@ -1957,7 +1957,15 @@ TEST(MutationEchoes, OwnChangesAreNeitherUndoneNorReportedBack) {
   });
   ASSERT_TRUE(c.connect().has_value());
   ASSERT_TRUE(c.mkdir("d", 0755).has_value());
-  for (int i = 0; i < 500 && !c.with_tree([](const MetadataTree& t) { return t.lookup("d/f").has_value(); }); ++i)
+  // The hook runs after the batch is in the tree and outside its lock, so wait
+  // for the report too, not just for "d/f" to appear.
+  const auto reported_something = [&] {
+    std::lock_guard lock(mu);
+    return !reported.empty();
+  };
+  for (int i = 0; i < 500 && !(c.with_tree([](const MetadataTree& t) { return t.lookup("d/f").has_value(); }) &&
+                               reported_something());
+       ++i)
     std::this_thread::sleep_for(10ms);
   EXPECT_TRUE(c.with_tree([](const MetadataTree& t) { return t.lookup("d").has_value(); }));
   EXPECT_TRUE(c.with_tree([](const MetadataTree& t) { return t.lookup("d/f").has_value(); }));
