@@ -125,6 +125,14 @@ jobs:
             if ($errors) { $bad++; Write-Host "::error file=$($f.FullName)::$($errors[0].Message)" } else { Write-Host "ok  $($f.Name)" }
           }
           if ($bad) { throw "$bad script(s) do not parse" }
+      - name: Shipped scripts are plain ASCII
+        shell: pwsh
+        run: |
+          # The GUI installer runs install.ps1 with Windows PowerShell 5.1, which reads
+          # a BOM-less script in the ANSI code page: an em dash prints as "â€”".
+          $hits = Select-String -Path scripts\install.ps1, scripts\register-hvsocket.ps1, installer\*.iss -Pattern '[^\x00-\x7F]'
+          foreach ($h in $hits) { Write-Host "::error file=$($h.Path),line=$($h.LineNumber)::non-ASCII character: $($h.Line.Trim())" }
+          if ($hits) { throw "$(@($hits).Count) line(s) with non-ASCII characters" }
       - name: Build the release zip exactly as release.yml does, then unpack it
         shell: pwsh
         run: |
@@ -147,6 +155,14 @@ jobs:
           if ($out -notmatch "would register logon task 'wsldrive-mount-W'") { throw 'the plan does not register the W: task' }
           if ($out -notmatch 'would start wsldrive-mount-W') { throw 'the plan does not start the mount' }
           if ($out -match 'needs the Linux build') { throw 'the Linux agent in the zip was not found from the unpacked layout' }
+      - name: Dry run - Direction A under Windows PowerShell 5.1 (what the GUI installer runs)
+        shell: pwsh
+        run: |
+          $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\scripts\install.ps1 -DryRun -Unattended -DriveLetter W -Distro Ubuntu -WslRoot '~' 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE" }
+          if ($out -notmatch "would register logon task 'wsldrive-mount-W'") { throw 'the plan does not register the W: task' }
+          if ($out -match '[^\x00-\x7F]') { throw 'mangled (non-ASCII) text in the 5.1 output' }
       - name: Dry run - several mounts from the example config
         shell: pwsh
         run: |

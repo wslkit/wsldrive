@@ -140,7 +140,7 @@ begin
   if distro = '' then distro := 'Ubuntu';
 
   PageA := CreateInputQueryPage(PageChoices.ID,
-    'Direction A — WSL folder as a drive', 'Choose the drive and folder.',
+    'Direction A - WSL folder as a drive', 'Choose the drive and folder.',
     'wsldrive will map the WSL folder below to the drive letter.');
   PageA.Add('Drive letter (e.g. W):', False);
   PageA.Add('WSL distro:', False);
@@ -150,7 +150,7 @@ begin
   PageA.Values[2] := '~';
 
   PageB := CreateInputQueryPage(PageA.ID,
-    'Direction B — Windows folder in WSL', 'Choose the folder and mount point.',
+    'Direction B - Windows folder in WSL', 'Choose the folder and mount point.',
     'wsldrive will mount the Windows folder below inside the distro.');
   PageB.Add('Windows folder (e.g. C:\projects):', False);
   PageB.Add('Mount point inside the distro:', False);
