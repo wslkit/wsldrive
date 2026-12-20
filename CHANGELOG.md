@@ -136,6 +136,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   binaries by copying them to a temporary name and renaming that over the old file, which works
   even while the old binary is still running. If that step fails, it reports the real error;
   under Windows PowerShell 5.1 it used to stop on the first line of error output instead.
+- Uninstalling from Settings no longer leaves an empty `C:\Program Files\wsldrive` behind when
+  that folder was first created by a script install. The uninstaller now removes the folder
+  whenever it is empty. The script it runs no longer tries to delete the folder itself while the
+  uninstaller still has a file open in it, which used to add errors to the log.
 - The agent turns on TCP keepalive and a 30-second limit on unacknowledged data for every TCP
   connection. A client that disappears without closing its connection is noticed within about 30
   seconds, so `--exit-when-idle` frees the port. Before, an agent whose data kept being resent could

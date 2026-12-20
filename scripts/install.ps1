@@ -251,7 +251,11 @@ if ($Uninstall) {
     Plan "delete $env:LOCALAPPDATA\wsldrive (staging copies)"
     if (-not $DryRun) { Remove-Item -Recurse -Force "$env:LOCALAPPDATA\wsldrive" -ErrorAction SilentlyContinue }
   }
-  if (Test-Path $InstallDir) {
+  if (Test-Path (Join-Path $InstallDir 'unins000.dat')) {
+    # Run from the setup program's uninstaller, which still has unins000.dat open
+    # and removes the files it installed (and the folder) once this returns.
+    Plan "leave $InstallDir to the setup program's uninstaller"
+  } elseif (Test-Path $InstallDir) {
     Plan "delete $InstallDir"
     if (-not $DryRun) {
       # Something may still hold a file for a moment after the processes ended.

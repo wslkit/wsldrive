@@ -305,3 +305,9 @@ Filename: "{app}\wsldrive.exe"; Parameters: "doctor --pause"; Description: "Chec
 Filename: "powershell.exe"; \
   Parameters: "-ExecutionPolicy Bypass -File ""{app}\scripts\install.ps1"" -Uninstall -Unattended -InstallDir ""{app}"""; \
   Flags: runhidden; RunOnceId: "wsldriveuninstall"
+
+[UninstallDelete]
+; Setup removes only folders it created. One made earlier by a script install
+; (scripts\install.ps1) is left behind empty unless removed here.
+Type: dirifempty; Name: "{app}\scripts"
+Type: dirifempty; Name: "{app}"
