@@ -125,6 +125,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   installer runs `install.ps1` with Windows PowerShell 5.1, which read the script's em dashes in the
   ANSI code page. The shipped scripts are now plain ASCII, and CI checks that and dry-runs the
   installer under 5.1 too.
+- After the installer looked up a distro's home folder, the rest of the setup window was printed
+  as a staircase, with each line starting where the previous one ended. Prompts in the interactive
+  installer also stopped showing what you typed. The script cut `wsl.exe` off as soon as it had
+  the first line of output, before `wsl.exe` could restore the console mode it had changed.
 - When WSL itself fails to start, `wsldrive doctor` now prints WSL's error code. For
   `ERROR_LOGON_TYPE_NOT_GRANTED` it also suggests the fix: `Restart-Service vmcompute` from an
   elevated prompt. That error appears when a group policy refresh takes the "Log on as a

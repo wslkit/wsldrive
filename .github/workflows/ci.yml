@@ -133,6 +133,15 @@ jobs:
           $hits = Select-String -Path scripts\install.ps1, scripts\register-hvsocket.ps1, installer\*.iss -Pattern '[^\x00-\x7F]'
           foreach ($h in $hits) { Write-Host "::error file=$($h.Path),line=$($h.LineNumber)::non-ASCII character: $($h.Line.Trim())" }
           if ($hits) { throw "$(@($hits).Count) line(s) with non-ASCII characters" }
+      - name: wsl.exe is never cut off by Select-Object -First
+        shell: pwsh
+        run: |
+          # Stopping the pipeline early kills wsl.exe before it restores the console
+          # mode: the setup window staircases and prompts stop echoing. Collect the
+          # output first: @(& wsl.exe ...) | Select-Object -First 1.
+          $hits = Select-String -Path scripts\*.ps1 -Pattern '&\s*wsl\.exe[^)]*\|\s*Select-Object\s+-First'
+          foreach ($h in $hits) { Write-Host "::error file=$($h.Path),line=$($h.LineNumber)::wsl.exe piped straight into Select-Object -First: $($h.Line.Trim())" }
+          if ($hits) { throw "$(@($hits).Count) line(s) cut wsl.exe off early" }
       - name: Build the release zip exactly as release.yml does, then unpack it
         shell: pwsh
         run: |

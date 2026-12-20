@@ -310,7 +310,11 @@ function Get-WslHome([string]$d) {
   $h = ''
   # A plain sh, not a login shell: a login shell may print a motd/banner first,
   # and not every distro has bash (Alpine).
-  try { $h = (& wsl.exe -d $d -- sh -c 'echo "$HOME"' 2>$null | Select-Object -First 1) } catch { $h = '' }
+  # Let wsl.exe run to the end before taking the first line. Piping it straight
+  # into Select-Object -First stops the pipeline early, which kills wsl.exe
+  # before it restores the console mode it changed: every later line in the
+  # setup window staircases, and prompts stop echoing what is typed.
+  try { $h = @(& wsl.exe -d $d -- sh -c 'echo "$HOME"' 2>$null) | Select-Object -First 1 } catch { $h = '' }
   if ($h) { $h = $h.Trim() }
   # wsl.exe reports "there is no distribution with the supplied name" on STDOUT,
   # so anything that is not an absolute Linux path is an error message, not a home.
