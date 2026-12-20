@@ -11,7 +11,8 @@ add_library(wsldrive_core STATIC
   protocol.cpp
   string_pool.cpp
   unicode.cpp
-  win_names.cpp)
+  win_names.cpp
+  wsl_diagnosis.cpp)
 add_library(wsldrive::core ALIAS wsldrive_core)
 
 target_include_directories(wsldrive_core

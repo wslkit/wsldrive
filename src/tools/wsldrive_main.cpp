@@ -45,6 +45,7 @@
 #include <fstream>
 #include <memory>
 #include "core/version.hpp"
+#include "core/wsl_diagnosis.hpp"
 
 #include <random>
 #include <string>
@@ -71,6 +72,45 @@ DWORD run_quiet(std::wstring cmd) {
     ::CloseHandle(pi.hThread);
   }
   return code;
+}
+
+// Like run_quiet, but also returns what the command wrote (stdout and stderr
+// together). A command still running after `timeout_ms` is killed.
+std::pair<DWORD, std::string> run_capture(std::wstring cmd, DWORD timeout_ms) {
+  SECURITY_ATTRIBUTES sa{.nLength = sizeof(SECURITY_ATTRIBUTES), .lpSecurityDescriptor = nullptr, .bInheritHandle = TRUE};
+  HANDLE read_end = nullptr;
+  HANDLE write_end = nullptr;
+  if (!::CreatePipe(&read_end, &write_end, &sa, 0)) return {1, {}};
+  ::SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);  // only the write end goes to the child
+  cmd.push_back(L'\0');
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = nullptr;
+  si.hStdOutput = write_end;
+  si.hStdError = write_end;
+  PROCESS_INFORMATION pi{};
+  const bool started =
+      ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0;
+  ::CloseHandle(write_end);  // so the read below sees EOF once the child exits
+  if (!started) {
+    ::CloseHandle(read_end);
+    return {1, {}};
+  }
+  std::string out;
+  std::thread reader([&] {
+    char buf[4096];
+    DWORD n = 0;
+    while (::ReadFile(read_end, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
+  });
+  if (::WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_TIMEOUT) ::TerminateProcess(pi.hProcess, 1);
+  reader.join();
+  DWORD code = 1;
+  ::GetExitCodeProcess(pi.hProcess, &code);
+  ::CloseHandle(pi.hProcess);
+  ::CloseHandle(pi.hThread);
+  ::CloseHandle(read_end);
+  return {code, std::move(out)};
 }
 
 // Starts a command without waiting for it. The caller kills it via the returned
@@ -749,22 +789,21 @@ int main(int argc, char** argv) {
     }
     // WSL actually runs: `wsl.exe -e true`.
     {
-      std::wstring cmd = L"wsl.exe -e true";
-      cmd.push_back(L'\0');
-      STARTUPINFOW si{};
-      si.cb = sizeof(si);
-      PROCESS_INFORMATION pi{};
-      DWORD code = 1;
-      if (::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        ::WaitForSingleObject(pi.hProcess, 10000);
-        ::GetExitCodeProcess(pi.hProcess, &code);
-        ::CloseHandle(pi.hProcess);
-        ::CloseHandle(pi.hThread);
-      }
+      const auto [code, out] = run_capture(L"wsl.exe -e true", 10000);
       if (code == 0)
         std::printf("[ok]   WSL is functional (ran a command in the default distro)\n");
       else {
         std::printf("[fail] could not run a command via WSL (exit %lu)\n", code);
+        if (const std::string err = wsld::wsl_error_code(out); !err.empty())
+          std::printf("       wsl.exe: Error code: %s\n", err.c_str());
+        if (const auto hint = wsld::diagnose_wsl_failure(out)) {
+          std::string_view advice = hint->advice;
+          while (!advice.empty()) {
+            const std::size_t nl = std::min(advice.find('\n'), advice.size());
+            std::printf("       %.*s\n", static_cast<int>(nl), advice.data());
+            advice.remove_prefix(std::min(nl + 1, advice.size()));
+          }
+        }
         ++problems;
       }
     }
