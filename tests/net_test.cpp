@@ -8,6 +8,15 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 namespace wsld::net {
 namespace {
 
@@ -148,6 +157,46 @@ TEST(Socket, SendToAPeerThatStopsReadingTimesOutInsteadOfBlocking) {
   ASSERT_FALSE(r.has_value()) << "a peer that never reads must not absorb 64 MiB";
   EXPECT_EQ(r.error(), Errc::Timeout) << "and the failure must be distinguishable from a broken pipe";
   EXPECT_LT(elapsed, std::chrono::seconds(30)) << "the send must give up on its own deadline";
+}
+
+// #158: an accepted TCP connection must give up on a peer that vanished without
+// a FIN or RST (a killed client behind WSL's localhost forwarding), or the agent
+// keeps its port for ~15 minutes - for good if the link is idle.
+TEST(Socket, AcceptedTcpConnectionsGiveUpOnAVanishedPeer) {
+  auto listener = Listener::bind(*Endpoint::parse("tcp://127.0.0.1:0"));
+  ASSERT_TRUE(listener.has_value()) << last_socket_error();
+  auto client = connect(listener->local());
+  ASSERT_TRUE(client.has_value());
+  auto peer = listener->accept(std::chrono::seconds(5));
+  ASSERT_TRUE(peer.has_value());
+
+  const auto opt = [&](int level, int name) {
+#ifdef _WIN32
+    DWORD v = 0;
+    int len = static_cast<int>(sizeof(v));
+    if (::getsockopt(static_cast<SOCKET>(peer->native()), level, name, reinterpret_cast<char*>(&v), &len) != 0)
+      return -1LL;
+#else
+    unsigned int v = 0;
+    socklen_t len = static_cast<socklen_t>(sizeof(v));
+    if (::getsockopt(peer->native(), level, name, &v, &len) != 0) return -1LL;
+#endif
+    return static_cast<long long>(v);
+  };
+  constexpr auto& t = kDeadPeerTimes;
+  EXPECT_NE(opt(SOL_SOCKET, SO_KEEPALIVE), 0);
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_KEEPINTVL), t.keepalive_interval.count());
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_KEEPCNT), t.keepalive_count);
+#ifdef _WIN32
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_KEEPALIVE), t.keepalive_idle.count());
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_MAXRT), t.user_timeout.count());
+#else
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_KEEPIDLE), t.keepalive_idle.count());
+  EXPECT_EQ(opt(IPPROTO_TCP, TCP_USER_TIMEOUT), t.user_timeout.count() * 1000);
+#endif
+  // Well short of the kernel's own ~15 minute retransmission limit.
+  EXPECT_LE(t.keepalive_idle + t.keepalive_interval * t.keepalive_count, std::chrono::seconds(60));
+  EXPECT_LE(t.user_timeout, std::chrono::seconds(60));
 }
 
 TEST(Socket, ConnectRefused) {

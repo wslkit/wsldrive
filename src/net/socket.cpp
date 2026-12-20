@@ -309,6 +309,32 @@ void Socket::set_nodelay(bool on) noexcept {
 #endif
 }
 
+void Socket::enable_dead_peer_detection() noexcept {
+  if (!valid()) return;
+  constexpr auto& t = kDeadPeerTimes;
+#ifdef _WIN32
+  const auto set = [this](int level, int name, DWORD v) {
+    (void)::setsockopt(static_cast<SOCKET>(s_), level, name, reinterpret_cast<const char*>(&v),
+                       static_cast<int>(sizeof(v)));
+  };
+  set(SOL_SOCKET, SO_KEEPALIVE, TRUE);
+  set(IPPROTO_TCP, TCP_KEEPALIVE, static_cast<DWORD>(t.keepalive_idle.count()));  // seconds
+  set(IPPROTO_TCP, TCP_KEEPINTVL, static_cast<DWORD>(t.keepalive_interval.count()));
+  set(IPPROTO_TCP, TCP_KEEPCNT, static_cast<DWORD>(t.keepalive_count));
+  set(IPPROTO_TCP, TCP_MAXRT, static_cast<DWORD>(t.user_timeout.count()));  // seconds
+#else
+  const auto set = [this](int level, int name, int v) {
+    (void)::setsockopt(s_, level, name, &v, static_cast<socklen_t>(sizeof(v)));
+  };
+  set(SOL_SOCKET, SO_KEEPALIVE, 1);
+  set(IPPROTO_TCP, TCP_KEEPIDLE, static_cast<int>(t.keepalive_idle.count()));
+  set(IPPROTO_TCP, TCP_KEEPINTVL, static_cast<int>(t.keepalive_interval.count()));
+  set(IPPROTO_TCP, TCP_KEEPCNT, t.keepalive_count);
+  const unsigned int user_ms = static_cast<unsigned int>(t.user_timeout.count()) * 1000u;
+  (void)::setsockopt(s_, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_ms, static_cast<socklen_t>(sizeof(user_ms)));
+#endif
+}
+
 void Socket::shutdown() noexcept {
   if (!valid()) return;
 #ifdef _WIN32
@@ -506,7 +532,10 @@ Result<Socket> Listener::accept() {
   if (s < 0) return fail(errno == EBADF || errno == EINVAL ? Errc::ConnectionClosed : Errc::IoError);
   Socket out(s);
 #endif
-  if (local_.kind == Endpoint::Kind::Tcp) out.set_nodelay(true);
+  if (local_.kind == Endpoint::Kind::Tcp) {
+    out.set_nodelay(true);
+    out.enable_dead_peer_detection();
+  }
   return out;
 }
 
