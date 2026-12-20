@@ -136,6 +136,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   binaries by copying them to a temporary name and renaming that over the old file, which works
   even while the old binary is still running. If that step fails, it reports the real error;
   under Windows PowerShell 5.1 it used to stop on the first line of error output instead.
+- The agent turns on TCP keepalive and a 30-second limit on unacknowledged data for every TCP
+  connection. A client that disappears without closing its connection is noticed within about 30
+  seconds, so `--exit-when-idle` frees the port. Before, an agent whose data kept being resent could
+  hold the port for about 15 minutes, and one on an idle link could hold it indefinitely (#158).
 - When WSL itself fails to start, `wsldrive doctor` now prints WSL's error code. For
   `ERROR_LOGON_TYPE_NOT_GRANTED` it also suggests the fix: `Restart-Service vmcompute` from an
   elevated prompt. That error appears when a group policy refresh takes the "Log on as a

@@ -42,6 +42,20 @@ struct Endpoint {
   [[nodiscard]] std::string to_string() const;
 };
 
+/// How quickly an accepted TCP connection gives up on a vanished peer; see
+/// Socket::enable_dead_peer_detection. Idle: about idle + interval * count.
+/// With data in flight: user_timeout.
+struct DeadPeerTimes {
+  std::chrono::seconds keepalive_idle;
+  std::chrono::seconds keepalive_interval;
+  int keepalive_count;
+  std::chrono::seconds user_timeout;
+};
+inline constexpr DeadPeerTimes kDeadPeerTimes{.keepalive_idle = std::chrono::seconds(10),
+                                              .keepalive_interval = std::chrono::seconds(5),
+                                              .keepalive_count = 3,
+                                              .user_timeout = std::chrono::seconds(30)};
+
 /// Thin RAII wrapper over a connected stream socket. Blocking I/O.
 class Socket {
  public:
@@ -84,6 +98,17 @@ class Socket {
   void set_receive_buffer(int bytes) noexcept;
 
   void set_nodelay(bool on) noexcept;
+
+  /// Fails the connection once the peer has vanished without a FIN or RST, as a
+  /// client behind WSL's localhost forwarding does when it is killed. TCP
+  /// keepalive probes an idle link, and a bound on unacknowledged data
+  /// (TCP_USER_TIMEOUT on Linux, TCP_MAXRT on Windows) ends one that is
+  /// retransmitting into nothing. Without it an agent held its port for ~15
+  /// minutes, or for good when idle (#158). A live peer's kernel answers probes
+  /// and ACKs data even while its process is busy, so a slow client is unaffected.
+  /// TCP only; Listener::accept applies it to every TCP connection.
+  void enable_dead_peer_detection() noexcept;
+
   void shutdown() noexcept;
   void close() noexcept;
 
