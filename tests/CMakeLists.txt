@@ -14,7 +14,8 @@ add_executable(core_tests
   string_pool_test.cpp
   unicode_test.cpp
   version_test.cpp
-  win_names_test.cpp)
+  win_names_test.cpp
+  wsl_diagnosis_test.cpp)
 
 target_link_libraries(core_tests PRIVATE wsldrive::core GTest::gtest_main)
 
