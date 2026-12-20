@@ -207,7 +207,7 @@ if (-not $DryRun -and -not (Test-Admin)) {
   $child.WaitForExit()
   exit $child.ExitCode
 }
-if ($DryRun) { Warn 'DRY RUN — nothing will be changed.' }
+if ($DryRun) { Warn 'DRY RUN - nothing will be changed.' }
 
 # ---- uninstall path --------------------------------------------------------
 if ($Uninstall) {
@@ -302,7 +302,7 @@ $linuxAgent = if ($LinuxAgent) { $LinuxAgent } else {
                    (Join-Path $PSScriptRoot 'wsldrived-linux-x64'), (Join-Path $PSScriptRoot 'wsldrived-linux'))
 }
 
-# Absolute $HOME inside a distro (cached — each distro is asked at most once).
+# Absolute $HOME inside a distro (cached - each distro is asked at most once).
 $script:WslHomeCache = @{}
 function Get-WslHome([string]$d) {
   if ([string]::IsNullOrWhiteSpace($d)) { return '' }
@@ -561,7 +561,7 @@ $needShutdown = $doB -and @($mounts | Where-Object { $_.Direction -eq 'B' -and $
 $agentWslPath = To-WslPath (Join-Path $InstallDir 'wsldrived.exe')  # Windows agent (Direction B), seen from WSL
 
 # ---- confirmation summary --------------------------------------------------
-Step 'Review — this is everything the installer will do'
+Step 'Review - this is everything the installer will do'
 Say  "  install dir      : $InstallDir"
 Say  "  binaries         : $srcCli"
 Say  "  mounts           : $($mounts.Count)"
@@ -777,7 +777,7 @@ foreach ($m in $mounts) {
 }
 if (-not $DryRun) {
   # The mount tasks run at the user's normal level, so their drive letters live in
-  # the interactive (non-elevated) session — this elevated installer cannot see
+  # the interactive (non-elevated) session - this elevated installer cannot see
   # them with Test-Path. Report the task state instead, which is what we can know.
   Start-Sleep -Seconds 3
   foreach ($m in $mounts) {
@@ -786,7 +786,7 @@ if (-not $DryRun) {
     else { Warn "$($m.TaskName) is '$st' (it retries, and starts again at logon)." }
   }
   Say ''
-  Say 'Drives appear in your normal (non-elevated) session within a few seconds —'
+  Say 'Drives appear in your normal (non-elevated) session within a few seconds -'
   Say 'a cold start has to boot WSL first. Check with: Get-PSDrive -PSProvider FileSystem'
 }
 

@@ -121,6 +121,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   one, instead of failing with "Transport endpoint is not connected" (#149).
 - `SHA256SUMS.txt` in a release now has Unix line endings, so `sha256sum -c SHA256SUMS.txt` works
   on Linux. With Windows line endings it reported every file as missing.
+- The setup window no longer shows garbled text such as `Review â€” this is everything...`. The GUI
+  installer runs `install.ps1` with Windows PowerShell 5.1, which read the script's em dashes in the
+  ANSI code page. The shipped scripts are now plain ASCII, and CI checks that and dry-runs the
+  installer under 5.1 too.
 - **A directory's mtime changes when an entry is added or removed through a mount.** The mirror
   left the parent's mtime alone until the watcher reported the real one, and gave a new directory
   mtime 0. git's untracked cache trusts an unchanged directory stat, so
