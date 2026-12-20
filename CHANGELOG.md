@@ -125,6 +125,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   installer runs `install.ps1` with Windows PowerShell 5.1, which read the script's em dashes in the
   ANSI code page. The shipped scripts are now plain ASCII, and CI checks that and dry-runs the
   installer under 5.1 too.
+- When WSL itself fails to start, `wsldrive doctor` now prints WSL's error code. For
+  `ERROR_LOGON_TYPE_NOT_GRANTED` it also suggests the fix: `Restart-Service vmcompute` from an
+  elevated prompt. That error appears when a group policy refresh takes the "Log on as a
+  service" right away from the Hyper-V compute service.
 - **A directory's mtime changes when an entry is added or removed through a mount.** The mirror
   left the parent's mtime alone until the watcher reported the real one, and gave a new directory
   mtime 0. git's untracked cache trusts an unchanged directory stat, so
