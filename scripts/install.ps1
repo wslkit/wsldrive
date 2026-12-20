@@ -563,6 +563,11 @@ if ($dupTask) { throw "Two mounts resolve to the same task name: $(($dupTask | F
 foreach ($m in @($mounts | Where-Object { $_.Direction -eq 'A' })) {
   if ($m.Drive -notmatch '^[A-Z]$') { throw "Bad drive letter '$($m.Drive)' (expected a single letter A-Z)." }
 }
+foreach ($m in $mounts) {
+  # WSL allows only these in a distro name, and the logon task passes it to
+  # wsl.exe -d unquoted (see "Direction B" below).
+  if ($m.Distro -notmatch '^[A-Za-z0-9._-]+$') { throw "Bad WSL distro name '$($m.Distro)' (letters, digits, '.', '-' and '_' only)." }
+}
 foreach ($m in @($mounts | Where-Object { $_.Direction -eq 'B' })) {
   # A missing folder would register a task that fails at every logon.
   if (-not $m.WinRoot) { throw "A Direction B mount ($($m.Mountpoint)) has no Windows folder (winRoot)." }
@@ -784,7 +789,10 @@ foreach ($m in $mounts) {
     # `mkdir -p ~/my win` (two directories) and mounted the wrong path.
     $mpSh = ConvertTo-ShPath $m.Mountpoint
     $bcmd = "~/.local/bin/wsldrive mount $mpSh --win-root $(ConvertTo-ShQuoted $winRootFwd) --win-agent $(ConvertTo-ShQuoted $agentWslPath) --port $($m.Port)$hvArgB"
-    $arg  = "-d $(ConvertTo-WinArg $m.Distro) -- bash -lc `"mkdir -p $mpSh; $bcmd`""
+    # The distro name goes unquoted: WSL 3.1.0 keeps the quotes in -d "Ubuntu"
+    # and reports "There is no distribution with the supplied name", so the task
+    # failed at every logon. Distro names never need quoting (checked above).
+    $arg  = "-d $($m.Distro) -- bash -lc `"mkdir -p $mpSh; $bcmd`""
     # Elevated ONLY when this mount actually uses hvsocket. The elevation buys
     # exactly one thing - Hyper-V admin for the hcsdiag VM-GUID lookup - and it
     # is not free: interop processes started from an elevated wsl.exe are

@@ -136,6 +136,10 @@ Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/
   binaries by copying them to a temporary name and renaming that over the old file, which works
   even while the old binary is still running. If that step fails, it reports the real error;
   under Windows PowerShell 5.1 it used to stop on the first line of error output instead.
+- **On WSL 3.1.0, the installer's Direction B mount failed at every logon.** WSL 3.1.0 keeps the
+  quotes in `wsl.exe -d "Ubuntu"` and reports "There is no distribution with the supplied name".
+  The logon task now passes the distro name without quotes, and the installer rejects a name that
+  has characters WSL doesn't allow.
 - `install.ps1 -Advanced` no longer accepts an empty answer for Direction B's Windows folder.
   Pressing Enter used to register a logon task with `--win-root ''`, which failed at every logon.
   The installer now asks again until the folder exists. A config file or unattended run with a

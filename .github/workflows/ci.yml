@@ -182,6 +182,12 @@ jobs:
             if ($out -notmatch [regex]::Escape("would register logon task '$t'")) { throw "the plan lacks task $t" }
           }
           if ($out -notmatch 'would register service GUIDs') { throw 'Direction B over hvsocket must register the service GUIDs' }
+          # WSL 3.1.0 keeps the quotes in -d "Ubuntu" and finds no such distro.
+          # The runner's console wraps long lines, so match on the output with the breaks removed.
+          $flat = $out -replace '\r?\n', ''
+          # A TCP mount runs "wsl.exe" through wsldrivew; an hvsocket one runs wsl.exe directly.
+          if ($flat -match '"?wsl\.exe"? -d "') { throw 'the Direction B task quotes the distro name for wsl.exe -d' }
+          if ($flat -notmatch '"?wsl\.exe"? -d [A-Za-z0-9._-]+ -- ') { throw 'the Direction B task does not pass wsl.exe -d <distro> --' }
       - name: Dry run - a colliding config is rejected
         shell: pwsh
         run: |
