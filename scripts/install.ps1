@@ -506,7 +506,14 @@ if ($Config) {
   } elseif ($Advanced -or $WinRoot) {
     $doB = AskYN 'Advanced: also mount a Windows folder inside WSL (Direction B)?' ([bool]$WinRoot)
     if ($doB) {
-      $WinRoot = Ask 'Windows folder to expose (e.g. C:\projects)' $WinRoot
+      # No usable default: Enter on an empty answer used to register a task with
+      # --win-root '' that could never mount. Ask until the folder exists.
+      while ($true) {
+        $WinRoot = Ask 'Windows folder to expose (e.g. C:\projects)' $WinRoot
+        if ($WinRoot -and (Test-Path -LiteralPath $WinRoot -PathType Container)) { break }
+        Warn $(if ($WinRoot) { "No such folder: $WinRoot" } else { 'A Windows folder is required for Direction B.' })
+        $WinRoot = ''
+      }
       $Mountpoint = Ask 'Mount point inside the distro' $Mountpoint
       if (-not $distro) { $distro = Ask 'WSL distro to mount into' (Get-DefaultDistro) }
     }
@@ -555,6 +562,14 @@ $dupTask = @($mounts | Group-Object TaskName | Where-Object { $_.Count -gt 1 })
 if ($dupTask) { throw "Two mounts resolve to the same task name: $(($dupTask | ForEach-Object { $_.Name }) -join ', ')" }
 foreach ($m in @($mounts | Where-Object { $_.Direction -eq 'A' })) {
   if ($m.Drive -notmatch '^[A-Z]$') { throw "Bad drive letter '$($m.Drive)' (expected a single letter A-Z)." }
+}
+foreach ($m in @($mounts | Where-Object { $_.Direction -eq 'B' })) {
+  # A missing folder would register a task that fails at every logon.
+  if (-not $m.WinRoot) { throw "A Direction B mount ($($m.Mountpoint)) has no Windows folder (winRoot)." }
+  if (-not (Test-Path -LiteralPath $m.WinRoot -PathType Container)) {
+    $msg = "Windows folder for $($m.Mountpoint) not found: $($m.WinRoot)"
+    if ($DryRun) { Warn $msg } else { throw $msg }
+  }
 }
 
 $doA = @($mounts | Where-Object { $_.Direction -eq 'A' }).Count -gt 0
