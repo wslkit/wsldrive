@@ -2,7 +2,7 @@
 
 ## v0.10.0
 
-Released 2026-12-16. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/RESULTS.md`,
+Released 2026-12-20. Tested on WSL 3.1.0 (kernel 6.18.64). Benchmarks in `bench/RESULTS.md`,
 "Re-measured for v0.10.0".
 
 ### Added
